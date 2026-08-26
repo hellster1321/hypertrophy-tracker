@@ -1,4 +1,4 @@
-import { PROGRAM, SESSION_TYPES, AXIAL_IDS } from '../data/program.js';
+import { PROGRAM, SESSION_TYPES } from '../data/program.js';
 
 export function getPhaseNumber(sessionNum) {
   if (sessionNum <= 12) return 1;
@@ -46,7 +46,8 @@ export function getActiveExercises(sessionType, sessionNum) {
     })
     .map((ex, idx) => ({
       ...ex,
-      setCount: getSetCount(ex, sessionNum, idx)
+      setCount: getSetCount(ex, sessionNum, idx),
+      optional: !!ex.optional
     }));
 }
 
@@ -61,18 +62,9 @@ export function getSessionWarnings(sessionNum) {
   if (sessionNum === 13) {
     warnings.push({ type: 'unlock', message: 'Bulgarian Split Squat now unlocked — added to Lower A from this session.' });
   }
-  if (sessionNum === 13) {
-    warnings.push({ type: 'unlock', message: 'Conventional Deadlift now available as an alternate for RDL on Lower B.' });
-  }
+
   return warnings;
 }
 
-// Check if a proposed substitution would put 2 axial exercises in the first 3 positions
-export function checkAxialViolation(exercises, swapIndex, newExerciseId) {
-  const proposed = exercises.map((ex, i) =>
-    i === swapIndex ? { ...ex, id: newExerciseId } : ex
-  );
-  const first3 = proposed.slice(0, 3);
-  const axialCount = first3.filter(ex => AXIAL_IDS.has(ex.id)).length;
-  return axialCount >= 2;
-}
+// The axial sequencing guardrail now lives in lib/catalog.js, where it can also
+// see the user's own exercises.

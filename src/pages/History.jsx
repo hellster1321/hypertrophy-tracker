@@ -1,25 +1,24 @@
 import { useState } from 'react';
 import { PROGRAM } from '../data/program.js';
 import { getPhaseName } from '../lib/session.js';
+import { sessionsInBlock, sortNewestFirst, blockLabel, blockDateRange } from '../lib/blocks.js';
+import { findExerciseName } from '../lib/catalog.js';
 
-function findExerciseName(sessionType, exerciseId) {
-  const exercises = PROGRAM[sessionType]?.exercises ?? [];
-  // Search all sessions for the exercise id (could be a substituted alt)
-  for (const s of Object.values(PROGRAM)) {
-    const found = s.exercises.find(e => e.id === exerciseId);
-    if (found) return found.name;
-    for (const e of s.exercises) {
-      const alt = e.alternates?.find(a => a.id === exerciseId);
-      if (alt) return alt.name;
-    }
-  }
-  return exerciseId;
-}
-
-export default function History({ sessions, onDelete, onBack }) {
+export default function History({ sessions, blocks, currentBlock, gyms, customExercises = [], onDelete, onUpdate, onBack }) {
+  const [viewBlock, setViewBlock] = useState(currentBlock);
   const [expanded, setExpanded] = useState(null);
 
-  const sorted = [...sessions].sort((a, b) => b.sessionNumber - a.sessionNumber);
+  // Show every block that exists, plus any block number found on a session,
+  // so nothing can become unreachable if the two ever drift apart.
+  const numbers = [...new Set([
+    ...blocks.map(b => b.number),
+    ...sessions.map(s => s.blockNumber ?? 1),
+    currentBlock
+  ])].sort((a, b) => b - a);
+
+  const blockOfNumber = n => blocks.find(b => b.number === n) ?? { number: n };
+  const visible = sortNewestFirst(sessionsInBlock(sessions, viewBlock));
+  const range = blockDateRange(blockOfNumber(viewBlock), sessionsInBlock(sessions, viewBlock));
 
   return (
     <div className="page">
@@ -30,11 +29,34 @@ export default function History({ sessions, onDelete, onBack }) {
       </header>
 
       <main className="history-main">
-        {sorted.length === 0 && (
-          <p className="empty-state">No sessions logged yet.</p>
+        {numbers.length > 1 && (
+          <div className="block-tabs">
+            {numbers.map(n => (
+              <button
+                key={n}
+                className={`block-tab${n === viewBlock ? ' active' : ''}`}
+                onClick={() => { setViewBlock(n); setExpanded(null); }}
+              >
+                Block {n}
+                {n === currentBlock && <span className="block-tab-current">current</span>}
+              </button>
+            ))}
+          </div>
         )}
 
-        {sorted.map(s => {
+        <div className="block-summary">
+          <span className="block-summary-name">{blockLabel(blockOfNumber(viewBlock))}</span>
+          <span className="block-summary-meta">
+            {visible.length} of 36 sessions{range ? ` · ${range}` : ''}
+            {viewBlock !== currentBlock ? ' · archived' : ''}
+          </span>
+        </div>
+
+        {visible.length === 0 && (
+          <p className="empty-state">No sessions logged in this block yet.</p>
+        )}
+
+        {visible.map(s => {
           const sInfo = PROGRAM[s.type];
           const isOpen = expanded === s.id;
           return (
@@ -49,19 +71,39 @@ export default function History({ sessions, onDelete, onBack }) {
                 </div>
                 <div className="history-right">
                   <span className="history-session-name">{sInfo?.name} — {sInfo?.subtitle}</span>
-                  <span className="history-date">{s.date}</span>
+                  <span className="history-date">
+                    {s.date}
+                    {s.gymId != null && gyms.some(g => g.id === s.gymId) && (
+                      <span className="history-gym"> · {gyms.find(g => g.id === s.gymId).name}</span>
+                    )}
+                  </span>
                 </div>
                 <span className="expand-icon">{isOpen ? '▲' : '▼'}</span>
               </button>
 
               {isOpen && (
                 <div className="history-detail">
+                  <div className="history-gym-row">
+                    <label className="note-label" htmlFor={`gym-${s.id}`}>Trained at</label>
+                    <select
+                      id={`gym-${s.id}`}
+                      className="gym-select"
+                      value={s.gymId ?? ''}
+                      onChange={e => onUpdate({ ...s, gymId: e.target.value === '' ? null : e.target.value })}
+                    >
+                      <option value="">Not recorded</option>
+                      {gyms.map(g => (
+                        <option key={g.id} value={g.id}>{g.name}</option>
+                      ))}
+                    </select>
+                  </div>
+
                   {s.note && (
                     <p className="session-note">📝 {s.note}</p>
                   )}
 
                   {s.exercises?.map(ex => {
-                    const displayName = findExerciseName(s.type, ex.exerciseId);
+                    const displayName = findExerciseName(ex.exerciseId, customExercises);
                     return (
                       <div key={ex.exerciseId} className="history-exercise">
                         <div className="history-ex-name">
@@ -73,10 +115,12 @@ export default function History({ sessions, onDelete, onBack }) {
                         <div className="history-sets">
                           {ex.sets?.map((set, i) => (
                             <span key={i} className="set-chip">
-                              {set.weight}kg × {set.reps} @ RIR {set.rir}
+                              {set.weight}kg × {set.reps}
+                              {set.rir == null ? '' : ` @ RIR ${set.rir}`}
                             </span>
                           ))}
                         </div>
+                        {ex.note && <p className="history-ex-note">📝 {ex.note}</p>}
                       </div>
                     );
                   })}
