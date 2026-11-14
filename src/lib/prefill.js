@@ -1,4 +1,6 @@
 import { sortNewestFirst } from './blocks.js';
+import { findExerciseDef } from './catalog.js';
+import { isGymSpecific } from './load.js';
 
 // A set only counts as real history if reps were actually recorded.
 function loggedSets(entry) {
@@ -15,10 +17,14 @@ function loggedSets(entry) {
  * Prefers the current gym. Different machine brands have different resistance
  * profiles, so the same exercise genuinely takes a different load at each gym.
  */
-export function findLastPerformance(sessions, exerciseId, gymId) {
+export function findLastPerformance(sessions, exerciseId, gymId, custom = []) {
   const ordered = sortNewestFirst(sessions);
   // Missing and null both mean "no gym recorded" — normalise so they compare.
   const here = gymId ?? null;
+  // Free weights and bodyweight: the same load means the same thing at any
+  // gym, so the latest session is the one to copy, wherever it was.
+  const def = findExerciseDef(exerciseId, custom);
+  const anyGym = def ? !isGymSpecific(def) : false;
 
   let fallback = null;
   for (const session of ordered) {
@@ -26,10 +32,11 @@ export function findLastPerformance(sessions, exerciseId, gymId) {
     const sets = loggedSets(entry);
     if (!sets.length) continue;
 
-    const sameGym = (session.gymId ?? null) === here;
+    const sameGym = anyGym || (session.gymId ?? null) === here;
     const performance = {
       sets,
       sameGym,
+      atThisGym: (session.gymId ?? null) === here,
       gymId: session.gymId ?? null,
       sessionNumber: session.sessionNumber,
       blockNumber: session.blockNumber ?? 1,
@@ -77,6 +84,10 @@ export function gymName(gyms, gymId) {
 export function prefillSourceLabel(source, gyms) {
   if (!source) return null;
   const where = `B${source.blockNumber} S${source.sessionNumber}`;
+  if (source.sameGym && source.atThisGym === false) {
+    const at = gymName(gyms, source.gymId);
+    return { tone: 'same', text: `Prefilled from your last session${at ? ` at ${at}` : ''} · ${where} — free weight, same load anywhere` };
+  }
   if (source.sameGym) {
     return { tone: 'same', text: `Prefilled from your last session here · ${where}` };
   }
@@ -119,4 +130,28 @@ export function summariseSets(sets) {
   return sets
     .map(s => `${s.weight === 0 ? 'BW' : s.weight}×${s.reps}`)
     .join(', ');
+}
+
+/**
+ * Which exercise to put in a slot by default: whatever you last did in that
+ * slot at this gym, if it is still on offer. Gyms differ in what they have, so
+ * if you always use the lying leg curl at one gym, that is what you get there.
+ * Falls back to the slot's own exercise.
+ */
+export function defaultExerciseForSlot(sessions, slot, gymId, custom = []) {
+  const here = gymId ?? null;
+  const allowed = new Set([
+    slot.id,
+    ...(slot.alternates ?? []).map(a => a.id),
+    ...custom.filter(c => !c.archived && !!c.isUpper === !!slot.isUpper).map(c => c.id)
+  ]);
+  for (const session of sortNewestFirst(sessions)) {
+    if ((session.gymId ?? null) !== here) continue;
+    const entry = session.exercises?.find(
+      e => e.exerciseId === slot.id || e.substitutedFor === slot.id
+    );
+    if (!entry || !(entry.sets ?? []).some(s => (s.reps ?? 0) > 0)) continue;
+    return allowed.has(entry.exerciseId) ? entry.exerciseId : slot.id;
+  }
+  return slot.id;
 }

@@ -1,8 +1,11 @@
 import { useState, useRef } from 'react';
-import { getSessionType, getPhaseName, getPhaseNumber, getPhaseRIR, getActiveExercises, getSessionWarnings, isLightWeek, isDeload } from '../lib/session.js';
-import { getProgressionInstruction } from '../lib/progression.js';
+import { getSessionType, getPhaseName, getPhaseNumber, getPhaseRIR, getActiveExercises, getSessionWarnings, isLightWeek, isDeload, getNextSessionContext, REENTRY } from '../lib/session.js';
+import { getProgressionInstruction, getStall } from '../lib/progression.js';
 import { blockLabel, sortNewestFirst } from '../lib/blocks.js';
+import { findExerciseName, findExerciseDef } from '../lib/catalog.js';
+import { defaultExerciseForSlot } from '../lib/prefill.js';
 import { PROGRAM } from '../data/program.js';
+import ConsistencyCard from '../components/ConsistencyCard.jsx';
 
 // A draft only counts as "in progress" once something has actually been typed.
 function draftHasContent(draft) {
@@ -17,26 +20,31 @@ function draftHasContent(draft) {
 }
 
 export default function Dashboard({
-  sessions, blockSessions, blocks, currentBlock, gyms, currentGym, customExercises, activeDraft,
-  onChangeGym, onManageGyms, onManageExercises, onStartSession, onViewHistory, onExport, onImport, onStartNewBlock
+  sessions, blockSessions, blocks, currentBlock, gyms, currentGym, customExercises, activeDraft, scheme = 'legacy36',
+  onChangeGym, onManageGyms, onManageExercises, onStartSession, onViewHistory, onViewProgress, onExport, onImport, onStartNewBlock
 }) {
   const [expandedSession, setExpandedSession] = useState(null);
   const importRef = useRef(null);
 
-  const completedCount = blockSessions.length;
-  const nextSessionNum = completedCount + 1;
-  const blockComplete = completedCount >= 36;
+  const ctx = getNextSessionContext(sessions, blockSessions, scheme);
+  const completedCount = ctx.sessionNumber - 1;
+  const nextSessionNum = ctx.sessionNumber;
+  const blockComplete = ctx.complete;
+  const reentry = !!ctx.reentry && !ctx.lateBreak;
 
-  const sessionType = getSessionType(nextSessionNum);
+  const sessionType = getSessionType(ctx.rotationIndex);
   const sessionInfo = PROGRAM[sessionType];
-  const phaseName = getPhaseName(nextSessionNum);
-  const phaseNum = getPhaseNumber(nextSessionNum);
-  const rir = getPhaseRIR(nextSessionNum);
-  const warnings = getSessionWarnings(nextSessionNum);
-  const activeExercises = getActiveExercises(sessionType, nextSessionNum);
-  const lightOrDeload = isLightWeek(nextSessionNum) || isDeload(nextSessionNum);
+  const phaseName = getPhaseName(nextSessionNum, scheme);
+  const phaseNum = getPhaseNumber(nextSessionNum, scheme);
+  const rir = getPhaseRIR(nextSessionNum, scheme, { reentry });
+  const phaseTarget = getPhaseRIR(nextSessionNum, scheme);
+  const warnings = getSessionWarnings(nextSessionNum, scheme, { reentry });
+  const activeExercises = getActiveExercises(sessionType, nextSessionNum, scheme, { reentry });
+  const deload = !reentry && isDeload(nextSessionNum, scheme);
+  const lightOrDeload = !reentry && (isLightWeek(nextSessionNum, scheme) || deload);
+  const mode = reentry ? 'reentry' : (scheme === 'b24' && deload ? 'deload' : 'normal');
 
-  const phaseProgress = Math.min(100, ((completedCount) / 36) * 100);
+  const phaseProgress = Math.min(100, (completedCount / ctx.length) * 100);
   const hasDraft = draftHasContent(activeDraft);
   const thisBlock = blocks.find(b => b.number === currentBlock);
   const archivedCount = sessions.length - blockSessions.length;
@@ -67,7 +75,7 @@ export default function Dashboard({
           <div className="phase-label">
             {blockComplete
               ? 'Block Complete 🎉'
-              : `Session ${nextSessionNum} of 36 · ${phaseName}`}
+              : `Session ${nextSessionNum} of ${ctx.length} · ${phaseName}`}
           </div>
           <div className="progress-bar-track">
             <div className="progress-bar-fill" style={{ width: `${phaseProgress}%` }} />
@@ -75,9 +83,11 @@ export default function Dashboard({
           <div className="phase-sub">{!blockComplete && `Phase ${phaseNum} · Target ${rir.label}`}</div>
         </section>
 
+        <ConsistencyCard sessions={sessions} onOpenProgress={onViewProgress} />
+
         {blockComplete ? (
           <section className="card">
-            <p className="text-center">You've completed all 36 sessions of this block. Time to reassess and plan the next one.</p>
+            <p className="text-center">You've completed all {ctx.length} sessions of this block. Time to reassess and plan the next one.</p>
             <button className="btn-primary btn-large mt-1" onClick={onStartNewBlock}>
               Start Block {currentBlock + 1}
             </button>
@@ -85,6 +95,29 @@ export default function Dashboard({
           </section>
         ) : (
           <>
+            {ctx.lateBreak && (
+              <div className="alert alert-info">
+                <div>
+                  {ctx.gapDays} days off after session {completedCount}. A break this late in
+                  the block counts as your deload — start the next block, beginning with
+                  {' '}{REENTRY.count} re-entry sessions.
+                </div>
+                <button className="btn-primary mt-1" onClick={onStartNewBlock}>
+                  Start Block {currentBlock + 1}
+                </button>
+              </div>
+            )}
+
+            {reentry && (
+              <div className="alert alert-info">
+                {ctx.reentry.index === 1
+                  ? `${ctx.gapDays} days since your last session.`
+                  : 'Second re-entry session.'}
+                {' '}Next up is re-entry {ctx.reentry.index} of {REENTRY.count}: 3 sets, previous loads,
+                RIR 3. It doesn’t count towards the block. You can switch it off when logging.
+              </div>
+            )}
+
             {/* Warnings */}
             {warnings.map(w => (
               <div key={w.type} className={`alert alert-${w.type === 'unlock' ? 'info' : 'warn'}`}>
@@ -132,25 +165,34 @@ export default function Dashboard({
 
               <ul className="exercise-preview-list">
                 {activeExercises.map(ex => {
-                  const prog = getProgressionInstruction(sessions, ex.id, {
+                  // Preview what you will actually do here: the slot's usual pick at this gym.
+                  const pickId = defaultExerciseForSlot(sessions, ex, currentGym, customExercises);
+                  const prog = getProgressionInstruction(sessions, pickId, {
                     gymId: currentGym, gyms, custom: customExercises,
-                    setCount: lightOrDeload ? 2 : ex.setCount
+                    setCount: lightOrDeload ? 2 : ex.setCount,
+                    target: phaseTarget, mode
                   });
+                  const stall = mode === 'normal'
+                    ? getStall(sessions, pickId, { gymId: currentGym, custom: customExercises })
+                    : null;
                   return (
                     <li key={ex.id} className={`exercise-preview-item${ex.optional ? ' is-optional' : ''}`}>
                       <div className="ex-preview-row">
                         <span className="ex-name">
-                          {ex.name}
+                          {findExerciseName(pickId, customExercises)}
                           {ex.optional && <span className="optional-tag">optional</span>}
                         </span>
                         <span className="ex-sets-reps">
-                          {lightOrDeload ? '2' : ex.setCount}×{ex.repLow}–{ex.repHigh}
+                          {lightOrDeload ? '2' : ex.setCount}×{(findExerciseDef(pickId, customExercises) ?? ex).repLow}–{(findExerciseDef(pickId, customExercises) ?? ex).repHigh}
                         </span>
                       </div>
                       {prog && (
                         <div className={`progression-hint hint-${prog.action}`}>
                           {prog.headline}
                         </div>
+                      )}
+                      {stall && (
+                        <div className="progression-hint hint-stall">⚑ Stalled {stall.sessions} sessions</div>
                       )}
                     </li>
                   );
@@ -174,7 +216,7 @@ export default function Dashboard({
                       className="history-item-header"
                       onClick={() => setExpandedSession(isExpanded ? null : s.id)}
                     >
-                      <span className="history-session-num">Session {s.sessionNumber}</span>
+                      <span className="history-session-num">{s.reentry ? 'Re-entry' : `Session ${s.sessionNumber}`}</span>
                       <span className="history-session-name">{sInfo?.name}</span>
                       <span className="history-date">{s.date}</span>
                       <span className="expand-icon">{isExpanded ? '▲' : '▼'}</span>
@@ -185,9 +227,7 @@ export default function Dashboard({
                         {s.exercises?.map(ex => (
                           <div key={ex.exerciseId} className="history-exercise">
                             <div className="history-ex-name">
-                              {ex.substitutedFor
-                                ? `${ex.exerciseId} (sub for ${ex.substitutedFor})`
-                                : ex.exerciseId}
+                              {findExerciseName(ex.exerciseId, customExercises)}
                             </div>
                             <div className="history-sets">
                               {ex.sets?.map((set, i) => (
@@ -216,6 +256,7 @@ export default function Dashboard({
       </main>
 
       <footer className="app-footer">
+        <button className="btn-ghost-sm" onClick={onViewProgress}>Progress</button>
         <button className="btn-ghost-sm" onClick={onManageGyms}>Gyms</button>
         <button className="btn-ghost-sm" onClick={onManageExercises}>Exercises</button>
         <button className="btn-ghost-sm" onClick={onExport}>Export</button>

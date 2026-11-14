@@ -1,8 +1,8 @@
-import { getPhaseRIR } from './session.js';
 import { sortNewestFirst } from './blocks.js';
 import { gymName } from './prefill.js';
 import { findExerciseDef } from './catalog.js';
-import { LOAD_INCREMENT_PCT, FIRST_BELT_LOAD_KG } from '../data/program.js';
+import { rirFloor } from './session.js';
+import { nextLoad, previousLoad, repTargetBeforeJump, loadLabel, equipmentOf, isGymSpecific } from './load.js';
 
 // A set only counts if reps were actually recorded. Weight 0 is legitimate
 // (bodyweight work), but 0 reps means the set was never performed.
@@ -10,42 +10,47 @@ function loggedSets(entry) {
   return (entry?.sets ?? []).filter(s => (s.reps ?? 0) > 0);
 }
 
-/**
- * Most recent session that logged this exercise slot, preferring one at the
- * given gym. Returns { sets, sessionNumber, gymId, sameGym }.
- */
-function findLastForSlot(sessions, exerciseId, gymId) {
-  const ordered = sortNewestFirst(sessions);
-  // Missing and null both mean "no gym recorded" — normalise so they compare.
-  const here = gymId ?? null;
-  let fallback = null;
-
-  for (const session of ordered) {
-    const entry = session.exercises?.find(
-      e => e.exerciseId === exerciseId || e.substitutedFor === exerciseId
-    );
-    const sets = loggedSets(entry);
-    if (!sets.length) continue;
-
-    const sameGym = (session.gymId ?? null) === here;
-    const hit = {
-      sets,
-      sessionNumber: session.sessionNumber,
-      gymId: session.gymId ?? null,
-      sameGym
-    };
-    if (sameGym) return hit;
-    if (!fallback) fallback = hit;
-  }
-  return fallback;
+// Re-entry and deload sessions are deliberately easy, so they say nothing about
+// whether a lift is ready to progress.
+function countsForProgression(session) {
+  return !session.reentry && session.kind !== 'deload';
 }
 
 /**
- * The load actually being worked at. Warm-up ramping inside a session means the
- * heaviest set is not always the working weight, so take the one used most
- * often and break ties on the heavier load.
+ * Exposures of exactly this exercise, newest first. Each exercise has its own
+ * history: a lying leg curl is not a seated leg curl, and a goblet squat's
+ * numbers say nothing about a front squat. (Before Nov 2026 an alternate was
+ * progressed on the slot's mixed history, which is why the hint text didn't
+ * follow a swap.)
  */
-function workingWeight(sets) {
+export function exposures(sessions, exerciseId, { gymId, sameGymOnly = false } = {}) {
+  const here = gymId ?? null;
+  const out = [];
+  for (const session of sortNewestFirst(sessions)) {
+    if (!countsForProgression(session)) continue;
+    const entry = session.exercises?.find(e => e.exerciseId === exerciseId);
+    const sets = loggedSets(entry);
+    if (!sets.length) continue;
+    const sameGym = (session.gymId ?? null) === here;
+    if (sameGymOnly && !sameGym) continue;
+    out.push({ sets, sessionNumber: session.sessionNumber, blockNumber: session.blockNumber ?? 1, gymId: session.gymId ?? null, date: session.date, sameGym });
+  }
+  return out;
+}
+
+// Machines: the latest session at this gym, falling back to elsewhere. Free
+// weights and bodyweight: simply the latest session, wherever it was.
+function findLast(sessions, exerciseId, gymId, gymSpecific = true) {
+  const all = exposures(sessions, exerciseId, { gymId });
+  if (!gymSpecific) return all[0] ? { ...all[0], sameGym: true } : null;
+  return all.find(e => e.sameGym) ?? all[0] ?? null;
+}
+
+/**
+ * The load actually being worked at: the one used most often, ties broken on
+ * the heavier load (a warm-up ramp shouldn't count as the working weight).
+ */
+export function workingWeight(sets) {
   const counts = new Map();
   for (const s of sets) {
     const w = s.weight ?? 0;
@@ -62,18 +67,8 @@ function workingWeight(sets) {
   return best;
 }
 
-/**
- * Next load up: a share of the current weight rather than a flat step, so the
- * jump stays proportionate whether the lift is 6 kg or 100 kg. Rounded to the
- * nearest half kilo — the app suggests, the plates available decide.
- */
-export function nextLoad(weight, { beltLoaded = false } = {}) {
-  if (!weight) {
-    // Bodyweight so far. Belt-loadable lifts get their first real load here.
-    return beltLoaded ? FIRST_BELT_LOAD_KG : 0;
-  }
-  const step = Math.max(0.5, Math.round(weight * LOAD_INCREMENT_PCT * 2) / 2);
-  return Math.round((weight + step) * 2) / 2;
+function setsAt(sets, weight) {
+  return sets.filter(s => (s.weight ?? 0) === weight);
 }
 
 export function formatLoad(weight) {
@@ -81,39 +76,51 @@ export function formatLoad(weight) {
   return `${weight} kg`;
 }
 
+function floorNote(sets, floor, name) {
+  const below = sets.findIndex(s => s.rir != null && s.rir < floor);
+  if (below < 0) return null;
+  return `Set ${below + 1} hit RIR ${sets[below].rir} last time — keep every set of ${name} at RIR ${floor} or more.`;
+}
+
 /**
  * What to do today for one exercise — always an answer, never silence.
  *
  * Double progression: hold the load and add reps until every set reaches the
- * top of the range, then add load and drop back toward the bottom. The old
- * version only spoke up when a set had already reached the top, which left the
- * most common case — mid-range, still building — with no instruction at all.
+ * top of the range, then add one real step of load (see lib/load.js) and drop
+ * back toward the bottom.
  *
- * Loads are compared within a gym. Machine brands differ enough that the same
- * exercise takes a different weight at each one, so a gym change is treated as
- * a fresh baseline rather than a stall.
+ * RIR is optional. It is only used to (a) flag a load that was too heavy — set
+ * 1 already below the phase target — and (b) point out a set that went below
+ * the exercise's floor. It never blocks a load increase.
+ *
+ * `target` is the RIR target for the upcoming session ({ low, high }).
+ * `mode` is 'normal', 'reentry' or 'deload'.
  */
-export function getProgressionInstruction(sessions, exerciseId, { gymId = null, gyms = [], custom = [], setCount = null } = {}) {
+export function getProgressionInstruction(sessions, exerciseId, {
+  gymId = null, gyms = [], custom = [], setCount = null, target = null, mode = 'normal'
+} = {}) {
   const exercise = findExerciseDef(exerciseId, custom);
   if (!exercise) return null;
 
   const { repLow, repHigh } = exercise;
   const targetSets = setCount ?? exercise.listedSets ?? 3;
-  const last = findLastForSlot(sessions, exerciseId, gymId);
+  const floor = rirFloor(exercise);
+  const last = findLast(sessions, exerciseId, gymId, isGymSpecific(exercise));
+  const kind = equipmentOf(exercise);
 
-  // Never done it before.
   if (!last) {
     return {
       action: 'first',
       headline: `Today: find a load × ${repLow}–${repHigh} reps`,
-      detail: `First time logging this. Pick a weight you could manage about ${repLow} times, then build reps from there.`,
+      detail: `First time logging ${exercise.name}. Pick a weight you could manage about ${repLow} times, then build reps from there.`,
       progressNote: null
     };
   }
 
   const weight = workingWeight(last.sets);
+  const work = setsAt(last.sets, weight);
+  const lastSummary = last.sets.map(s => s.reps).join(', ');
 
-  // Different gym: the number from elsewhere is not a baseline here.
   if (!last.sameGym) {
     const whereFrom = gymName(gyms, last.gymId);
     const loadNote = weight > 0 ? ` (${weight} kg)` : '';
@@ -123,50 +130,147 @@ export function getProgressionInstruction(sessions, exerciseId, { gymId = null, 
       detail: gymId == null
         ? `Last logged${whereFrom ? ` at ${whereFrom}` : ''}${loadNote}. Set this session's gym so loads are compared like-for-like.`
         : whereFrom
-          ? `First time here for this lift. Last done at ${whereFrom}${loadNote} — match the effort, not the number.`
-          : `No record of this lift at this gym. Last logged${loadNote} with no gym recorded — set today's load by feel.`,
+          ? `First time here for ${exercise.name}. Last done at ${whereFrom}${loadNote} — match the effort, not the number.`
+          : `No record of ${exercise.name} at this gym. Last logged${loadNote} with no gym recorded — set today's load by feel.`,
       progressNote: null
     };
   }
 
-  const rir = getPhaseRIR(last.sessionNumber);
-  const atTop = last.sets.filter(
-    s => s.reps >= repHigh && (s.rir == null || s.rir <= rir.high)
-  ).length;
-  const done = last.sets.length;
-  const lastSummary = last.sets.map(s => s.reps).join(', ');
+  if (mode === 'reentry') {
+    return {
+      action: 'reentry',
+      headline: `Today: ${formatLoad(weight)} × ${targetSets} sets, stop at RIR 3`,
+      detail: `Re-entry after a break. Same load as last time (${lastSummary}); leave 3 reps in the tank on every set.`,
+      progressNote: null
+    };
+  }
 
-  // Every set at the top of the range — earn the jump.
-  if (atTop >= done && done >= 1) {
-    const up = nextLoad(weight, { beltLoaded: exercise.beltLoaded });
+  if (mode === 'deload') {
+    const light = weight ? Math.round(weight * 0.6 * 2) / 2 : 0;
+    return {
+      action: 'deload',
+      headline: `Today: ~${formatLoad(light)} × ${repLow}–${repHigh}, 2 sets`,
+      detail: `Deload: about 60% of your working load (${formatLoad(weight)}), RIR 4–5. Move well, then go home.`,
+      progressNote: null
+    };
+  }
+
+  const jump = nextLoad(exercise, weight);
+  const { top, extended } = repTargetBeforeJump(exercise, weight);
+  // Lighter back-off sets are ignored; it takes at least two working sets (or
+  // every set, if fewer were done) at the top of the range.
+  const allTop = work.length >= Math.min(2, last.sets.length) && work.every(s => s.reps >= top);
+  const note = floorNote(last.sets, floor, exercise.name);
+
+  // Every set at the top of the range — take a real step up.
+  if (allTop) {
+    if (!jump.step) {
+      return {
+        action: 'increase',
+        headline: `Today: make ${exercise.name} harder`,
+        detail: `Last time ${lastSummary} — every set at the top. Slow the lowering phase, pause at the hardest point, or move to a harder variation.`,
+        progressNote: note
+      };
+    }
     return {
       action: 'increase',
-      headline: `Today: ${formatLoad(up)} × ${repLow}+ reps`,
+      headline: `Today: ${loadLabel(kind, jump.load)} × ${repLow}+ reps`,
       detail: weight
         ? `Last time ${formatLoad(weight)} for ${lastSummary} — every set at the top, so up you go. Landing near ${repLow} is expected; build from there.`
-        : `Last time bodyweight for ${lastSummary} — every set at the top. Add ${FIRST_BELT_LOAD_KG} kg on the belt and expect to land near ${repLow}.`,
-      progressNote: null
+        : `Last time bodyweight for ${lastSummary} — every set at the top. Add ${jump.load} kg on the belt and expect to land near ${repLow}.`,
+      progressNote: note
     };
   }
 
-  // Some sets at the top — finish the job at this load.
+  // Set 1 was already harder than the phase target: the load is too heavy.
+  const first = last.sets[0];
+  if (target && first?.rir != null && first.rir < target.low && weight > 0) {
+    const down = previousLoad(exercise, weight);
+    return {
+      action: 'reduce',
+      headline: `Today: ${loadLabel(kind, down)} × ${repLow}+ reps`,
+      detail: `Set 1 was RIR ${first.rir} last time (${formatLoad(weight)} for ${lastSummary}). The target is RIR ${target.low}–${target.high} on set 1, so go one step lighter and build back up.`,
+      progressNote: note
+    };
+  }
+
+  // Below the bottom of the range on every set — too heavy for the prescription.
+  const bestReps = Math.max(...last.sets.map(s => s.reps));
+  if (bestReps < repLow && weight > 0) {
+    const down = previousLoad(exercise, weight);
+    return {
+      action: 'reduce',
+      headline: `Today: ${loadLabel(kind, down)} × ${repLow}–${repHigh} reps`,
+      detail: `Last time ${formatLoad(weight)} for ${lastSummary} — below the ${repLow}–${repHigh} range. Drop one step and build back to ${repHigh}.`,
+      progressNote: note
+    };
+  }
+
+  const extNote = extended
+    ? `The next step (${loadLabel(kind, jump.load)}) is a big jump, so reach ${top} on every set before taking it.`
+    : null;
+  const atTop = work.filter(s => s.reps >= top).length;
+  const done = last.sets.length;
+
   if (atTop > 0) {
     return {
       action: 'hold',
-      headline: `Today: ${formatLoad(weight)} × ${repHigh} on every set`,
-      detail: `Last time ${lastSummary}. Same load — get ${repHigh} on all of them.`,
-      progressNote: `${atTop} of ${done} sets at the top — ${done - atTop} more and you move up.`
+      headline: `Today: ${formatLoad(weight)} × ${top} on every set`,
+      detail: `Last time ${lastSummary}. Same load — get ${top} on all of them.`,
+      progressNote: [extNote, `${atTop} of ${done} sets at the top — ${done - atTop} more and you move up.`, note].filter(Boolean).join(' ')
     };
   }
 
-  // Mid-range and still building. This is the common case the app used to
-  // leave blank, so it gets the most concrete instruction of the lot.
   const lowest = Math.min(...last.sets.map(s => s.reps));
-  const aim = Math.min(lowest + 1, repHigh);
+  const aim = Math.min(lowest + 1, top);
   return {
     action: 'build',
     headline: `Today: ${formatLoad(weight)} × ${aim}+ reps`,
     detail: `Last time ${lastSummary}. Same load — beat ${lowest} on every set.`,
-    progressNote: `Reach ${repHigh} on all ${targetSets} sets to earn the next load.`
+    progressNote: [extNote ?? `Reach ${top} on all ${targetSets} sets to earn the next load.`, note].filter(Boolean).join(' ')
   };
+}
+
+/**
+ * Stall check: has this exercise gone 3+ sessions at this gym without moving
+ * the working weight or the average reps at that weight?
+ *
+ * Returns null, or { sessions, headline } where `sessions` is how many
+ * exposures in a row have shown no gain.
+ */
+export function getStall(sessions, exerciseId, { gymId = null, custom = [] } = {}) {
+  const exercise = findExerciseDef(exerciseId, custom);
+  if (!exercise) return null;
+  const hist = exposures(sessions, exerciseId, { gymId, sameGymOnly: isGymSpecific(exercise) });
+  if (hist.length < 3) return null;
+
+  const score = e => {
+    const w = workingWeight(e.sets);
+    const at = setsAt(e.sets, w);
+    const avg = at.reduce((n, s) => n + s.reps, 0) / at.length;
+    return { w, avg: Math.round(avg * 10) / 10 };
+  };
+  const beats = (a, b) => a.w > b.w || (a.w === b.w && a.avg > b.avg);
+
+  // Walk back from the newest: the streak is how far back we can go with
+  // nothing newer beating the oldest exposure in the window.
+  let streak = 1;
+  for (let k = 1; k < hist.length; k++) {
+    const base = score(hist[k]);
+    const newer = hist.slice(0, k).map(score);
+    if (newer.some(s => beats(s, base))) break;
+    streak = k + 1;
+  }
+  if (streak < 3) return null;
+
+  const latest = score(hist[0]);
+  const bestReps = Math.max(...hist[0].sets.map(st => st.reps));
+  const { top } = repTargetBeforeJump(exercise, latest.w);
+  let fix;
+  if (latest.avg >= top) fix = 'You keep reaching the top — take the load step this time.';
+  else if (bestReps < exercise.repLow) fix = 'You are below the rep range — drop one load step and rebuild.';
+  else fix = 'Same load, but add one rep to set 1 only next time — small wins restart progress.';
+
+  const where = isGymSpecific(exercise) ? ' at this gym' : '';
+  return { sessions: streak, headline: `No gain in ${streak} sessions${where}. ${fix}` };
 }

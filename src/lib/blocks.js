@@ -12,7 +12,13 @@ export function sessionsInBlock(sessions, blockNumber) {
  * Session numbers restart at 1 each block, so block has to be compared first.
  */
 export function compareChronological(a, b) {
-  return blockOf(a) - blockOf(b) || a.sessionNumber - b.sessionNumber;
+  // A re-entry session shares its number with the counted session that follows
+  // it, so within a number re-entry sessions come first, in their own order.
+  const re = s => (s.reentry ? (s.reentryIndex ?? 1) : 99);
+  return blockOf(a) - blockOf(b)
+    || a.sessionNumber - b.sessionNumber
+    || re(a) - re(b)
+    || String(a.date ?? '').localeCompare(String(b.date ?? ''));
 }
 
 export function sortNewestFirst(sessions) {

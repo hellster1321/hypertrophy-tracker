@@ -150,7 +150,9 @@ export async function getCurrentBlockNumber() {
 export async function startNewBlock(name) {
   const db = await getDB();
   const current = await getCurrentBlockNumber();
-  const today = new Date().toISOString().slice(0, 10);
+  // Local date, not UTC (UTC dates Brisbane mornings as the previous day).
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const currentRecord = await db.get(BLOCKS, current);
 
   const tx = db.transaction([BLOCKS, META], 'readwrite');
@@ -161,11 +163,14 @@ export async function startNewBlock(name) {
     name: currentRecord?.name ?? null
   });
   const next = current + 1;
+  // Blocks from here on use the 24-session Revision 2 structure. Older blocks
+  // have no scheme and keep reading as the original 36-session plan.
   await tx.objectStore(BLOCKS).put({
     number: next,
     startedAt: today,
     endedAt: null,
-    name: name?.trim() || null
+    name: name?.trim() || null,
+    scheme: 'b24'
   });
   await tx.objectStore(META).put({ key: 'currentBlock', value: next });
   await tx.done;

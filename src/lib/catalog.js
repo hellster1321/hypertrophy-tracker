@@ -1,4 +1,4 @@
-import { PROGRAM, AXIAL_IDS, RETIRED_EXERCISES } from '../data/program.js';
+import { PROGRAM, AXIAL_IDS, RETIRED_EXERCISES, EXERCISE_EQUIPMENT } from '../data/program.js';
 
 /**
  * One place that knows about every exercise the app can talk about: the built-in
@@ -40,13 +40,21 @@ export function findExerciseDef(id, custom = []) {
   const mine = custom.find(e => e.id === id);
   if (mine) return mine;
 
-  // An alternate inherits its slot's rep range and upper/lower flag.
+  // An alternate inherits its slot's rep range and upper/lower flag, unless it
+  // declares its own. Equipment is never inherited blindly: a dumbbell bench is
+  // not loaded like a barbell bench.
   const owned = findAlternateOwner(id);
   if (owned) {
+    const { alt, slot } = owned;
+    const equipment = alt.equipment ?? EXERCISE_EQUIPMENT[alt.id] ?? slot.equipment;
     return {
-      ...owned.slot,
-      id: owned.alt.id,
-      name: owned.alt.name,
+      ...slot,
+      ...alt,
+      equipment,
+      // A lat pulldown in the pull-up slot is not belt-loaded.
+      beltLoaded: alt.beltLoaded ?? (equipment === 'bodyweight' ? !!slot.beltLoaded : false),
+      maxSets: alt.maxSets ?? slot.maxSets,
+      slotId: slot.id,
       optional: false,
       alternates: []
     };

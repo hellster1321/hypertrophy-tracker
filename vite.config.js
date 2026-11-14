@@ -11,7 +11,7 @@ export default defineConfig({
       manifest: {
         name: 'Hypertrophy Tracker',
         short_name: 'HyperTrack',
-        description: 'Track your 36-session hypertrophy training block',
+        description: 'Track your 24-session hypertrophy training blocks',
         theme_color: '#1a1a2e',
         background_color: '#0f0f1a',
         display: 'standalone',

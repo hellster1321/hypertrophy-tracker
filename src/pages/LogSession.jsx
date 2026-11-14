@@ -1,13 +1,14 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
-import { getSessionType, getActiveExercises, getPhaseName, getPhaseRIR, getSessionWarnings, isLightWeek, isDeload } from '../lib/session.js';
+import { getSessionType, getActiveExercises, getPhaseName, getPhaseRIR, getSessionWarnings, isLightWeek, isDeload, getNextSessionContext, rirFloor, REENTRY } from '../lib/session.js';
 import { axialViolation, pickerOptions, findExerciseName, findExerciseDef } from '../lib/catalog.js';
 import ExerciseForm from './ExerciseForm.jsx';
-import { getProgressionInstruction } from '../lib/progression.js';
-import { getExercisePrefill, findLastPerformance, prefillSourceLabel, getRecentPerformances, summariseSets, gymName } from '../lib/prefill.js';
+import { getProgressionInstruction, getStall } from '../lib/progression.js';
+import { getExercisePrefill, findLastPerformance, prefillSourceLabel, getRecentPerformances, summariseSets, gymName, defaultExerciseForSlot } from '../lib/prefill.js';
 import { useRestTimer, restFor, restRangeLabel, formatDuration } from '../lib/rest.js';
 import { useDraftAutosave, formatSavedAt } from '../lib/draft.js';
 import { getDraft, deleteDraft, clearDraftsUpTo, draftId } from '../db/index.js';
 import { PROGRAM } from '../data/program.js';
+import { localDate } from '../lib/dates.js';
 
 function makeEmptySet() {
   return { weight: '', reps: '', rir: '', prefilled: false };
@@ -31,13 +32,18 @@ function prefillSets(sessions, exerciseId, gymId, setCount) {
   return pf ? pf.sets : emptySets(setCount);
 }
 
-function makeStates(activeExercises, sessions, gymId) {
-  return activeExercises.map(ex => ({
-    exerciseId: ex.id,
-    substitutedFor: null,
-    note: '',
-    sets: prefillSets(sessions, ex.id, gymId, ex.setCount)
-  }));
+// Each slot starts on whatever you last did in it at this gym (so a gym
+// without a seated leg curl opens on the lying curl you always use there).
+function makeStates(activeExercises, sessions, gymId, custom = [], setCountFor = ex => ex.setCount) {
+  return activeExercises.map(ex => {
+    const id = defaultExerciseForSlot(sessions, ex, gymId, custom);
+    return {
+      exerciseId: id,
+      substitutedFor: id !== ex.id ? ex.id : null,
+      note: '',
+      sets: prefillSets(sessions, id, gymId, setCountFor(ex))
+    };
+  });
 }
 
 // Rebuild editor state from a stored draft, tolerating a draft written when the
@@ -99,19 +105,33 @@ function hasOwnInput(exerciseStates, note) {
 }
 
 export default function LogSession({
-  sessions, blockSessions, blockNumber, gyms, currentGymId, customExercises,
+  sessions, blockSessions, blockNumber, scheme = 'legacy36', gyms, currentGymId, customExercises,
   onSave, onCancel, onChangeGym, onManageGyms, onAddCustomExercise
 }) {
-  const nextSessionNum = blockSessions.length + 1;
-  const sessionType = getSessionType(nextSessionNum);
+  const ctx = useMemo(
+    () => getNextSessionContext(sessions, blockSessions, scheme),
+    [sessions, blockSessions, scheme]
+  );
+  const nextSessionNum = ctx.sessionNumber;
+  // Drafts are keyed on position in the block, re-entry sessions included.
+  const ordinal = ctx.ordinal;
+  const sessionType = getSessionType(ctx.rotationIndex);
   const sessionInfo = PROGRAM[sessionType];
-  const phaseName = getPhaseName(nextSessionNum);
-  const rir = getPhaseRIR(nextSessionNum);
-  const warnings = getSessionWarnings(nextSessionNum);
-  const lightOrDeload = isLightWeek(nextSessionNum) || isDeload(nextSessionNum);
+  const [reentry, setReentry] = useState(!!ctx.reentry);
+  const phaseName = getPhaseName(nextSessionNum, scheme);
+  const rir = getPhaseRIR(nextSessionNum, scheme, { reentry });
+  const phaseTarget = getPhaseRIR(nextSessionNum, scheme);
+  const warnings = getSessionWarnings(nextSessionNum, scheme, { reentry });
+  const deload = !reentry && isDeload(nextSessionNum, scheme);
+  const lightOrDeload = !reentry && (isLightWeek(nextSessionNum, scheme) || deload);
+  const progressionMode = reentry ? 'reentry' : (scheme === 'b24' && deload ? 'deload' : 'normal');
   const activeExercises = useMemo(
-    () => getActiveExercises(sessionType, nextSessionNum),
-    [sessionType, nextSessionNum]
+    () => getActiveExercises(sessionType, nextSessionNum, scheme),
+    [sessionType, nextSessionNum, scheme]
+  );
+  const setCountFor = useCallback(
+    ex => (reentry ? Math.min(REENTRY.sets, ex.maxSets ?? REENTRY.sets) : ex.setCount),
+    [reentry]
   );
 
   const [gymId, setGymId] = useState(currentGymId ?? null);
@@ -137,7 +157,7 @@ export default function LogSession({
     let cancelled = false;
     (async () => {
       try {
-        const draft = await getDraft(blockNumber, nextSessionNum);
+        const draft = await getDraft(blockNumber, ordinal);
         if (cancelled) return;
         if (draft) {
           const states = restoreStates(activeExercises, draft);
@@ -147,9 +167,10 @@ export default function LogSession({
           setGymId(draftGym);
           prevGym.current = draftGym;
           setAddedOptional(Array.isArray(draft.addedOptional) ? draft.addedOptional : []);
+          if (typeof draft.reentry === 'boolean') setReentry(draft.reentry);
           setRestored(hasOwnInput(states, draft.note ?? ''));
         } else {
-          setExerciseStates(makeStates(activeExercises, sessions, currentGymId ?? null));
+          setExerciseStates(makeStates(activeExercises, sessions, currentGymId ?? null, customExercises, setCountFor));
         }
       } catch (err) {
         console.error('Could not read draft', err);
@@ -159,7 +180,7 @@ export default function LogSession({
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [blockNumber, nextSessionNum, activeExercises]);
+  }, [blockNumber, ordinal, activeExercises]);
 
   // Switching gym mid-setup re-prefills anything the user has not typed over,
   // because the same exercise takes a different load on different machines.
@@ -168,31 +189,53 @@ export default function LogSession({
     if (prevGym.current === gymId) return;
     prevGym.current = gymId;
     setExerciseStates(prev => prev.map((ex, i) => {
-      if (!isUntouched(ex.sets)) return ex;
-      const setCount = activeExercises[i]?.setCount ?? ex.sets.length;
-      return { ...ex, sets: prefillSets(sessions, ex.exerciseId, gymId, setCount) };
+      if (!isUntouched(ex.sets) || ex.note?.trim()) return ex;
+      const slot = activeExercises[i];
+      if (!slot) return ex;
+      // New gym: switch an untouched slot to what you usually do there.
+      const id = defaultExerciseForSlot(sessions, slot, gymId, customExercises);
+      return {
+        ...ex,
+        exerciseId: id,
+        substitutedFor: id !== slot.id ? slot.id : null,
+        sets: prefillSets(sessions, id, gymId, setCountFor(slot))
+      };
     }));
-  }, [gymId, hydrated, sessions, activeExercises]);
+  }, [gymId, hydrated, sessions, activeExercises, customExercises, setCountFor]);
+
+  // Turning re-entry on or off changes the set count; re-prefill untouched cards.
+  const prevReentry = useRef(reentry);
+  useEffect(() => {
+    if (!hydrated || prevReentry.current === reentry) return;
+    prevReentry.current = reentry;
+    setExerciseStates(prev => prev.map((ex, i) => {
+      if (!isUntouched(ex.sets)) return ex;
+      const slot = activeExercises[i];
+      return slot ? { ...ex, sets: prefillSets(sessions, ex.exerciseId, gymId, setCountFor(slot)) } : ex;
+    }));
+  }, [reentry, hydrated, sessions, activeExercises, gymId, setCountFor]);
 
   const buildDraft = useCallback(() => ({
-    id: draftId(blockNumber, nextSessionNum),
-    sessionNumber: nextSessionNum,
+    id: draftId(blockNumber, ordinal),
+    sessionNumber: ordinal,
+    countedNumber: nextSessionNum,
     blockNumber,
     gymId,
     type: sessionType,
     updatedAt: new Date().toISOString(),
     note,
+    reentry,
     addedOptional,
     exerciseStates: exerciseStates.map((ex, i) => ({
       ...ex,
       originalId: activeExercises[i]?.id ?? ex.exerciseId
     }))
-  }), [blockNumber, nextSessionNum, gymId, sessionType, note, addedOptional, exerciseStates, activeExercises]);
+  }), [blockNumber, ordinal, nextSessionNum, gymId, sessionType, note, reentry, addedOptional, exerciseStates, activeExercises]);
 
   const { status: draftStatus, savedAt } = useDraftAutosave(
     hydrated && !saving,
     buildDraft,
-    [exerciseStates, note, gymId, addedOptional]
+    [exerciseStates, note, gymId, addedOptional, reentry]
   );
 
   const updateSet = useCallback((exIdx, setIdx, field, value) => {
@@ -252,7 +295,7 @@ export default function LogSession({
         // A different exercise means different numbers — re-prefill from the
         // new exercise's own history, unless the user has already typed.
         const sets = isUntouched(ex.sets)
-          ? prefillSets(sessions, newId, gymId, activeExercises[i].setCount)
+          ? prefillSets(sessions, newId, gymId, setCountFor(activeExercises[i]))
           : ex.sets;
         return {
           ...ex,
@@ -262,7 +305,7 @@ export default function LogSession({
         };
       })
     );
-  }, [exerciseStates, activeExercises, sessions, gymId, customExercises]);
+  }, [exerciseStates, activeExercises, sessions, gymId, customExercises, setCountFor]);
 
   // Creating an exercise from inside a session: save it, then select it in the
   // slot that asked for it — subject to the same axial guardrail as any swap.
@@ -283,11 +326,11 @@ export default function LogSession({
       if (i !== exIdx) return ex;
       const originalId = activeExercises[i].id;
       const sets = isUntouched(ex.sets)
-        ? prefillSets(sessions, created.id, gymId, activeExercises[i].setCount)
+        ? prefillSets(sessions, created.id, gymId, setCountFor(activeExercises[i]))
         : ex.sets;
       return { ...ex, exerciseId: created.id, substitutedFor: originalId, sets };
     }));
-  }, [onAddCustomExercise, exerciseStates, customExercises, activeExercises, sessions, gymId]);
+  }, [onAddCustomExercise, exerciseStates, customExercises, activeExercises, sessions, gymId, setCountFor]);
 
   // Optional exercises are not part of the session until you choose them.
   // Dropping one clears anything typed into it, so it cannot be saved by accident.
@@ -336,32 +379,35 @@ export default function LogSession({
     setSaveError(null);
     const session = {
       id: crypto.randomUUID(),
+      // Re-entry sessions carry the number of the counted session they precede.
       sessionNumber: nextSessionNum,
       blockNumber,
       gymId,
       type: sessionType,
-      date: new Date().toISOString().slice(0, 10),
+      date: localDate(),
       note,
+      kind: reentry ? 'reentry' : (deload && scheme === 'b24' ? 'deload' : 'normal'),
+      ...(reentry ? { reentry: true, reentryIndex: ctx.reentry?.index ?? 1 } : {}),
       exercises
     };
     try {
       await onSave(session);
       // Only drop the draft once the real session is committed.
-      await clearDraftsUpTo(blockNumber, nextSessionNum);
+      await clearDraftsUpTo(blockNumber, ordinal);
     } catch (err) {
       console.error('Save failed', err);
       setSaveError('Save failed — your entries are still stored as a draft. Try again.');
       setSaving(false);
     }
-  }, [blockNumber, nextSessionNum, gymId, sessionType, note, exerciseStates, onSave]);
+  }, [blockNumber, nextSessionNum, ordinal, gymId, sessionType, note, exerciseStates, onSave, reentry, deload, scheme, ctx]);
 
   const handleDiscardDraft = useCallback(async () => {
     if (!confirm('Discard the entries typed for this session? This cannot be undone.')) return;
-    await deleteDraft(blockNumber, nextSessionNum);
-    setExerciseStates(makeStates(activeExercises, sessions, gymId));
+    await deleteDraft(blockNumber, ordinal);
+    setExerciseStates(makeStates(activeExercises, sessions, gymId, customExercises, setCountFor));
     setNote('');
     setRestored(false);
-  }, [blockNumber, nextSessionNum, activeExercises, sessions, gymId]);
+  }, [blockNumber, ordinal, activeExercises, sessions, gymId, customExercises, setCountFor]);
 
   const draftLabel =
     draftStatus === 'error' ? 'Draft not saved — check storage'
@@ -378,25 +424,41 @@ export default function LogSession({
   const renderExerciseCard = (ex, exIdx) => {
     const exState = exerciseStates[exIdx];
     if (!exState) return null;
-    // A custom exercise carries its own rep range, so it is progressed on
-    // its own history rather than the built-in slot's.
-    const isCustomPick = customExercises.some(c => c.id === exState.exerciseId);
-    const progId = isCustomPick ? exState.exerciseId : ex.id;
-    const prog = getProgressionInstruction(sessions, progId, {
-      gymId, gyms, custom: customExercises,
-      setCount: lightOrDeload ? 2 : ex.setCount
+    // Every exercise — slot, built-in alternate or custom — is progressed on
+    // its own history, so the hint follows whatever is selected.
+    const setCount = lightOrDeload ? 2 : setCountFor(ex);
+    const prog = getProgressionInstruction(sessions, exState.exerciseId, {
+      gymId, gyms, custom: customExercises, setCount,
+      target: phaseTarget, mode: progressionMode
     });
-    const source = findLastPerformance(sessions, exState.exerciseId, gymId);
+    const stall = progressionMode === 'normal'
+      ? getStall(sessions, exState.exerciseId, { gymId, custom: customExercises })
+      : null;
+    const source = findLastPerformance(sessions, exState.exerciseId, gymId, customExercises);
     const sourceLabel = prefillSourceLabel(source, gyms);
     const showSource = sourceLabel && exState.sets.some(s => s.prefilled);
-    const picker = pickerOptions(ex, nextSessionNum, customExercises);
+    // Your own exercises appear only in the slots you've used them in (plus
+    // whatever is selected), so the list isn't padded with every custom lift.
+    const usedHere = new Set(
+      sessions.flatMap(s => (s.exercises ?? [])
+        .filter(e => e.substitutedFor === ex.id)
+        .map(e => e.exerciseId))
+    );
+    const picker = pickerOptions(
+      ex, nextSessionNum,
+      customExercises.filter(c => usedHere.has(c.id) || c.id === exState.exerciseId)
+    );
     const picked = customExercises.find(c => c.id === exState.exerciseId);
     // Show what is actually selected, not the slot it sits in — otherwise a card
     // can read "Front Squat" while the picker says Barbell Back Squat.
     const selected = findExerciseDef(exState.exerciseId, customExercises) ?? ex;
     const isSwapped = exState.exerciseId !== ex.id;
     const recent = getRecentPerformances(sessions, exState.exerciseId, 3);
-    const restPeriod = restFor(ex);
+    const restPeriod = restFor(selected);
+    const floor = rirFloor(selected);
+    const belowFloor = exState.sets
+      .map((st, i) => ({ i, rir: String(st.rir).trim() === '' ? null : parseInt(st.rir) }))
+      .filter(x => x.rir != null && Number.isFinite(x.rir) && x.rir < floor);
     const restRunning = rest.timer?.exerciseId === exState.exerciseId;
     const noteOpen = openNotes[exIdx] || !!exState.note;
 
@@ -406,9 +468,10 @@ export default function LogSession({
           <div>
             <div className="ex-card-name">{selected.name}</div>
             <div className="ex-card-meta">
-              {lightOrDeload ? 2 : ex.setCount} sets ·{' '}
+              {setCount} sets ·{' '}
               {selected.repLow ?? ex.repLow}–{selected.repHigh ?? ex.repHigh} reps ·{' '}
               {rir.label}
+              {scheme === 'b24' && floor > 0 && !reentry && ` · no set below RIR ${floor}`}
             </div>
             {isSwapped && (
               <div className="ex-card-sub">
@@ -460,6 +523,9 @@ export default function LogSession({
             {prog.progressNote && (
               <div className="target-progress">{prog.progressNote}</div>
             )}
+            {stall && (
+              <div className="target-stall">⚑ {stall.headline}</div>
+            )}
           </div>
         )}
 
@@ -493,15 +559,22 @@ export default function LogSession({
               onChange={e => updateSet(exIdx, setIdx, 'reps', e.target.value)}
             />
             <input
-              className="set-input"
+              className={`set-input${scheme === 'b24' && setIdx < exState.sets.length - 1 ? ' rir-optional' : ''}`}
               type="number"
               inputMode="numeric"
-              placeholder="3"
+              placeholder={scheme === 'b24' && setIdx < exState.sets.length - 1 ? '–' : 'RIR'}
+              aria-label={`RIR for set ${setIdx + 1}`}
               value={set.rir}
               onChange={e => updateSet(exIdx, setIdx, 'rir', e.target.value)}
             />
           </div>
         ))}
+
+        {belowFloor.length > 0 && (
+          <div className="floor-warning">
+            Set {belowFloor.map(x => x.i + 1).join(', ')} below RIR {floor} — stop {selected.name} sets earlier, and don’t add load next time.
+          </div>
+        )}
 
         <div className="set-controls">
           <button className="btn-ghost-sm" onClick={() => removeSet(exIdx)}>− Set</button>
@@ -573,7 +646,9 @@ export default function LogSession({
         <button className="btn-ghost" onClick={onCancel}>← Back</button>
         <div className="header-center">
           <div className="session-header-name">{sessionInfo.name}</div>
-          <div className="session-header-sub">Session {nextSessionNum} · {phaseName} · {rir.label}</div>
+          <div className="session-header-sub">
+            {reentry ? `Re-entry · before session ${nextSessionNum}` : `Session ${nextSessionNum} · ${phaseName}`} · {rir.label}
+          </div>
         </div>
         <button className="btn-primary" onClick={handleSave} disabled={saving}>
           {saving ? 'Saving…' : 'Save'}
@@ -612,6 +687,26 @@ export default function LogSession({
           </div>
         </section>
 
+        {scheme === 'b24' && (
+          <label className="reentry-toggle">
+            <input
+              type="checkbox"
+              checked={reentry}
+              onChange={e => setReentry(e.target.checked)}
+            />
+            <span>
+              Re-entry session (doesn’t count)
+              {ctx.reentry && (
+                <span className="reentry-why">
+                  {ctx.reentry.index === 1
+                    ? ` — ${ctx.gapDays} days since your last session`
+                    : ' — second of two after your break'}
+                </span>
+              )}
+            </span>
+          </label>
+        )}
+
         {warnings.map(w => (
           <div key={w.type} className={`alert alert-${w.type === 'unlock' ? 'info' : 'warn'}`}>
             {w.message}
@@ -648,7 +743,7 @@ export default function LogSession({
                   <span>
                     <span className="optional-offer-name">Add {ex.name}</span>
                     <span className="optional-offer-meta">
-                      {ex.setCount} sets · {ex.repLow}–{ex.repHigh} reps
+                      {setCountFor(ex)} sets · {ex.repLow}–{ex.repHigh} reps
                     </span>
                   </span>
                 </button>

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { PROGRAM } from '../data/program.js';
-import { getPhaseName } from '../lib/session.js';
+import { getPhaseName, schemeOf, blockLength } from '../lib/session.js';
 import { sessionsInBlock, sortNewestFirst, blockLabel, blockDateRange } from '../lib/blocks.js';
 import { findExerciseName } from '../lib/catalog.js';
 
@@ -19,6 +19,8 @@ export default function History({ sessions, blocks, currentBlock, gyms, customEx
   const blockOfNumber = n => blocks.find(b => b.number === n) ?? { number: n };
   const visible = sortNewestFirst(sessionsInBlock(sessions, viewBlock));
   const range = blockDateRange(blockOfNumber(viewBlock), sessionsInBlock(sessions, viewBlock));
+  const scheme = schemeOf(blockOfNumber(viewBlock));
+  const counted = visible.filter(s => !s.reentry).length;
 
   return (
     <div className="page">
@@ -47,7 +49,7 @@ export default function History({ sessions, blocks, currentBlock, gyms, customEx
         <div className="block-summary">
           <span className="block-summary-name">{blockLabel(blockOfNumber(viewBlock))}</span>
           <span className="block-summary-meta">
-            {visible.length} of 36 sessions{range ? ` · ${range}` : ''}
+            {counted} of {blockLength(scheme)} sessions{range ? ` · ${range}` : ''}
             {viewBlock !== currentBlock ? ' · archived' : ''}
           </span>
         </div>
@@ -66,8 +68,12 @@ export default function History({ sessions, blocks, currentBlock, gyms, customEx
                 onClick={() => setExpanded(isOpen ? null : s.id)}
               >
                 <div className="history-left">
-                  <span className="history-session-num">Session {s.sessionNumber}</span>
-                  <span className="history-phase-tag">{getPhaseName(s.sessionNumber)}</span>
+                  <span className="history-session-num">
+                    {s.reentry ? `Re-entry ${s.reentryIndex ?? 1}` : `Session ${s.sessionNumber}`}
+                  </span>
+                  <span className="history-phase-tag">
+                    {s.reentry ? 'After a break' : getPhaseName(s.sessionNumber, scheme)}
+                  </span>
                 </div>
                 <div className="history-right">
                   <span className="history-session-name">{sInfo?.name} — {sInfo?.subtitle}</span>

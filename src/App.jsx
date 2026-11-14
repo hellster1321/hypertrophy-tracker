@@ -7,11 +7,13 @@ import {
   getCustomExercises, addCustomExercise, updateCustomExercise, deleteCustomExercise, replaceCustomExercises
 } from './db/index.js';
 import { sessionsInBlock, blockOf } from './lib/blocks.js';
+import { schemeOf, blockLength } from './lib/session.js';
 import Dashboard from './pages/Dashboard.jsx';
 import LogSession from './pages/LogSession.jsx';
 import History from './pages/History.jsx';
 import Gyms from './pages/Gyms.jsx';
 import CustomExercises from './pages/CustomExercises.jsx';
+import Progress from './pages/Progress.jsx';
 
 export default function App() {
   const [page, setPage] = useState('dashboard');
@@ -179,7 +181,7 @@ export default function App() {
       `Start Block ${currentBlock + 1}?\n\n` +
       `Block ${currentBlock} (${done} session${done === 1 ? '' : 's'}) will be archived and stays ` +
       `fully browsable in History. Nothing is deleted.\n\n` +
-      `The new block starts again at Session 1 of 36.`
+      `The new block starts at Session 1 of ${blockLength('b24')}.`
     );
     if (!ok) return;
     const name = prompt('Name this block? (optional — e.g. "Autumn 2026")', '') ?? '';
@@ -198,6 +200,9 @@ export default function App() {
   }
 
   const blockSessions = sessionsInBlock(sessions, currentBlock);
+  const scheme = schemeOf(blocks.find(b => b.number === currentBlock));
+  // Drafts are keyed on the session's position in the block (re-entry sessions
+  // included), stored in the draft's sessionNumber field.
   const activeDraft = drafts.find(
     d => (d.blockNumber ?? 1) === currentBlock && d.sessionNumber === blockSessions.length + 1
   ) ?? null;
@@ -214,11 +219,13 @@ export default function App() {
           currentGym={currentGym}
           customExercises={customExercises}
           activeDraft={activeDraft}
+          scheme={scheme}
           onChangeGym={handleChangeGym}
           onManageGyms={() => setPage('gyms')}
           onManageExercises={() => setPage('exercises')}
           onStartSession={() => setPage('log')}
           onViewHistory={() => setPage('history')}
+          onViewProgress={() => setPage('progress')}
           onExport={handleExport}
           onImport={handleImport}
           onStartNewBlock={handleStartNewBlock}
@@ -229,6 +236,7 @@ export default function App() {
           sessions={sessions}
           blockSessions={blockSessions}
           blockNumber={currentBlock}
+          scheme={scheme}
           gyms={gyms}
           currentGymId={currentGym}
           customExercises={customExercises}
@@ -248,6 +256,15 @@ export default function App() {
           customExercises={customExercises}
           onDelete={handleDeleteSession}
           onUpdate={handleUpdateSession}
+          onBack={() => setPage('dashboard')}
+        />
+      )}
+      {page === 'progress' && (
+        <Progress
+          sessions={sessions}
+          gyms={gyms}
+          currentGym={currentGym}
+          customExercises={customExercises}
           onBack={() => setPage('dashboard')}
         />
       )}
