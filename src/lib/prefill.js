@@ -1,10 +1,11 @@
 import { sortNewestFirst } from './blocks.js';
 import { findExerciseDef } from './catalog.js';
 import { isGymSpecific } from './load.js';
+import { realSets } from './sets.js';
 
 // A set only counts as real history if reps were actually recorded.
-function loggedSets(entry) {
-  return (entry?.sets ?? []).filter(s => (s.reps ?? 0) > 0);
+function loggedSets(entry, def = null) {
+  return realSets(entry?.sets ?? [], def);
 }
 
 /**
@@ -29,7 +30,7 @@ export function findLastPerformance(sessions, exerciseId, gymId, custom = []) {
   let fallback = null;
   for (const session of ordered) {
     const entry = session.exercises?.find(e => e.exerciseId === exerciseId);
-    const sets = loggedSets(entry);
+    const sets = loggedSets(entry, def);
     if (!sets.length) continue;
 
     const sameGym = anyGym || (session.gymId ?? null) === here;
@@ -107,10 +108,11 @@ export function prefillSourceLabel(source, gyms) {
  */
 export function getRecentPerformances(sessions, exerciseId, limit = 3) {
   const ordered = sortNewestFirst(sessions);
+  const recentDef = findExerciseDef(exerciseId);
   const out = [];
   for (const session of ordered) {
     const entry = session.exercises?.find(e => e.exerciseId === exerciseId);
-    const sets = loggedSets(entry);
+    const sets = loggedSets(entry, recentDef);
     if (!sets.length) continue;
     out.push({
       sets,

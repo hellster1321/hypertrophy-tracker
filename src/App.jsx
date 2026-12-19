@@ -181,7 +181,8 @@ export default function App() {
       `Start Block ${currentBlock + 1}?\n\n` +
       `Block ${currentBlock} (${done} session${done === 1 ? '' : 's'}) will be archived and stays ` +
       `fully browsable in History. Nothing is deleted.\n\n` +
-      `The new block starts at Session 1 of ${blockLength('b24')}.`
+      `The new block runs Revision 3 and starts at Session 1 of ${blockLength('r3')}. ` +
+      `The first session of each type is a calibration session.`
     );
     if (!ok) return;
     const name = prompt('Name this block? (optional — e.g. "Autumn 2026")', '') ?? '';
@@ -200,7 +201,9 @@ export default function App() {
   }
 
   const blockSessions = sessionsInBlock(sessions, currentBlock);
-  const scheme = schemeOf(blocks.find(b => b.number === currentBlock));
+  const thisBlock = blocks.find(b => b.number === currentBlock);
+  const scheme = schemeOf(thisBlock);
+  const calibrate = !!thisBlock?.calibrate;
   // Drafts are keyed on the session's position in the block (re-entry sessions
   // included), stored in the draft's sessionNumber field.
   const activeDraft = drafts.find(
@@ -220,6 +223,7 @@ export default function App() {
           customExercises={customExercises}
           activeDraft={activeDraft}
           scheme={scheme}
+          calibrate={calibrate}
           onChangeGym={handleChangeGym}
           onManageGyms={() => setPage('gyms')}
           onManageExercises={() => setPage('exercises')}
@@ -237,6 +241,7 @@ export default function App() {
           blockSessions={blockSessions}
           blockNumber={currentBlock}
           scheme={scheme}
+          calibrate={calibrate}
           gyms={gyms}
           currentGymId={currentGym}
           customExercises={customExercises}

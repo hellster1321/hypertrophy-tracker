@@ -4,6 +4,9 @@ import { REST_PERIODS } from '../data/program.js';
 const STORAGE_KEY = 'hypertrack-rest-timer';
 
 export function restFor(slot) {
+  // Revision 3 slots can set their own rest (machine isolation 90–120 s,
+  // the second exercise of a superset 60–90 s after the pair).
+  if (slot?.rest) return slot.rest;
   return REST_PERIODS[slot?.tier] ?? REST_PERIODS.isolation;
 }
 

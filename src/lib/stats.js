@@ -141,32 +141,47 @@ export function loggedExercises(sessions, custom = []) {
 
 /* ---------- Priority muscles ---------- */
 
-// Direct work only. Hammer and Zottman curls count for both biceps and
-// forearms (brachialis/brachioradialis).
+// Direct work only, per the Revision 3 volume table. Hammer and Zottman curls
+// count for both biceps and forearms (brachialis/brachioradialis); dips and
+// push-ups count for chest.
+const ids = list => new Set(list);
+const PUSHUPS = ['pushup', 'pushup-feet-elevated', 'pushup-deficit', 'pushup-deficit-elevated', 'pushup-weighted', 'pushup-deficit-a'];
+const HAMMER_REVERSE = ['hammer-curl', 'cross-hammer', 'rope-hammer', 'incline-hammer', 'preacher-hammer', 'zottman', 'reverse-curl', 'db-reverse-curl', 'reverse-cable-curl'];
 const PRIORITY = {
-  biceps: new Set(['bicep-curl', 'hammer-curl', 'cross-hammer', 'zottman', 'reverse-curl']),
-  forearms: new Set(['hammer-curl', 'cross-hammer', 'zottman', 'reverse-curl'])
+  chest: ids(['bench', 'db-bench', 'machine-chest-press', 'smith-bench', 'dip', 'machine-dip', 'incline-db', 'incline-machine', 'incline-smith', 'incline-barbell', 'cable-fly', 'pec-deck', 'low-cable-fly', 'low-high-fly', ...PUSHUPS]),
+  biceps: ids(['incline-db-curl', 'bicep-curl', 'db-curl', 'ez-curl', 'cable-curl', 'preacher-curl', 'incline-db-curl', ...HAMMER_REVERSE]),
+  forearms: ids(HAMMER_REVERSE),
+  triceps: ids(['tricep-pushdown', 'bar-pushdown', 'db-kickback', 'cable-kickback', 'overhead-tri', 'db-overhead-tri', 'ez-overhead-tri', 'skullcrusher', 'sa-cable-overhead', 'machine-tri-ext', 'close-grip-bench']),
+  quads: ids(['hack-squat-sub', 'hack-squat', 'pendulum-squat', 'pendulum-squat-b', 'belt-squat', 'belt-squat-lp', 'v-squat', 'leg-press-low', 'leg-press', 'leg-press-sub', 'single-leg-press', 'leg-extension', 'sl-leg-extension', 'reverse-nordic', 'squat', 'back-squat', 'goblet', 'smith-squat']),
+  hamstrings: ids(['seated-leg-curl-a', 'lying-curl-a', 'standing-curl-a', 'cable-curl-a', 'lying-curl-b', 'seated-leg-curl-b', 'standing-curl-b', 'cable-curl-b', 'slider-curl', 'nordic', 'nordic-a']),
+  calves: ids(['leg-press-calf', 'leg-press-calf-b', 'seated-calf-b', 'seated-calf-sub', 'standing-calf', 'standing-pause', 'db-calf', 'sl-calf', 'smith-calf', 'db-seated-calf'])
 };
 
-// Weekly direct-set targets from the program (Intensification volume table).
-export const PRIORITY_TARGETS = { biceps: 9, forearms: 6 };
+// Weekly direct-set targets from the Revision 3 volume table.
+export const PRIORITY_TARGETS = { chest: 12, biceps: 9, forearms: 6, triceps: 6, quads: 12, hamstrings: 6, calves: 6 };
+export const PRIORITY_LABELS = { chest: 'Chest', biceps: 'Biceps', forearms: 'Forearms', triceps: 'Triceps', quads: 'Quads', hamstrings: 'Hamstrings', calves: 'Calves' };
+const MUSCLES = Object.keys(PRIORITY_TARGETS);
 
 function musclesOf(exerciseId, custom) {
-  const out = [];
-  if (PRIORITY.biceps.has(exerciseId)) out.push('biceps');
-  if (PRIORITY.forearms.has(exerciseId)) out.push('forearms');
+  const out = MUSCLES.filter(m => PRIORITY[m].has(exerciseId));
   if (!out.length) {
     // Custom exercises: go by name.
     const name = (custom.find(c => c.id === exerciseId)?.name ?? '').toLowerCase();
-    if (/curl/.test(name) && !/leg/.test(name)) out.push('biceps');
+    if (!name) return out;
+    if (/leg curl|nordic/.test(name)) out.push('hamstrings');
+    else if (/curl/.test(name)) out.push('biceps');
     if (/(hammer|reverse|zottman|wrist|forearm)/.test(name)) out.push('forearms');
+    if (/(pushdown|tricep|skull|kickback)/.test(name)) out.push('triceps');
+    if (/(bench|chest|fly|dip|push-?up)/.test(name)) out.push('chest');
+    if (/(leg press|squat|leg extension)/.test(name)) out.push('quads');
+    if (/calf/.test(name)) out.push('calves');
   }
   return out;
 }
 
-/** Direct sets per week for biceps and forearms, oldest first. */
+/** Direct sets per week for each priority muscle, oldest first. */
 export function prioritySetsByWeek(sessions, weeks = 8, custom = [], today = localDate()) {
-  const buckets = weeklyCounts([], weeks, today).map(w => ({ start: w.start, current: w.current, biceps: 0, forearms: 0 }));
+  const buckets = weeklyCounts([], weeks, today).map(w => ({ start: w.start, current: w.current, ...Object.fromEntries(MUSCLES.map(m => [m, 0])) }));
   for (const s of sessions) {
     if (!s.date) continue;
     const ws = weekStart(s.date);

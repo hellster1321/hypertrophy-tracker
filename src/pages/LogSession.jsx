@@ -1,13 +1,14 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
-import { getSessionType, getActiveExercises, getPhaseName, getPhaseRIR, getSessionWarnings, isLightWeek, isDeload, getNextSessionContext, rirFloor, REENTRY } from '../lib/session.js';
-import { axialViolation, pickerOptions, findExerciseName, findExerciseDef } from '../lib/catalog.js';
+import { getSessionType, getActiveExercises, getPhaseName, getPhaseRIR, getPhaseRIRSummary, getSessionWarnings, isLightWeek, isDeload, getNextSessionContext, rirFloor, REENTRY, isModern, slotLabels, supersetRole, estimateMinutes, warmupMinutesFor } from '../lib/session.js';
+import { axialViolation, isAxialExercise, pickerOptions, findExerciseName, findExerciseDef, slotKeys } from '../lib/catalog.js';
 import ExerciseForm from './ExerciseForm.jsx';
 import { getProgressionInstruction, getStall } from '../lib/progression.js';
 import { getExercisePrefill, findLastPerformance, prefillSourceLabel, getRecentPerformances, summariseSets, gymName, defaultExerciseForSlot } from '../lib/prefill.js';
 import { useRestTimer, restFor, restRangeLabel, formatDuration } from '../lib/rest.js';
 import { useDraftAutosave, formatSavedAt } from '../lib/draft.js';
 import { getDraft, deleteDraft, clearDraftsUpTo, draftId } from '../db/index.js';
-import { PROGRAM } from '../data/program.js';
+import { programFor } from '../lib/programs.js';
+import { MCGILL_BIG_3, backBand } from '../data/program-r3.js';
 import { localDate } from '../lib/dates.js';
 
 function makeEmptySet() {
@@ -41,7 +42,7 @@ function makeStates(activeExercises, sessions, gymId, custom = [], setCountFor =
       exerciseId: id,
       substitutedFor: id !== ex.id ? ex.id : null,
       note: '',
-      sets: prefillSets(sessions, id, gymId, setCountFor(ex))
+      sets: prefillSets(sessions, id, gymId, setCountFor(ex, id))
     };
   });
 }
@@ -104,35 +105,65 @@ function hasOwnInput(exerciseStates, note) {
   );
 }
 
+// Consecutive slots sharing a superset key render together in one group.
+function groupSupersets(items) {
+  const groups = [];
+  for (const item of items) {
+    const key = item.ex.superset ?? null;
+    const last = groups[groups.length - 1];
+    if (key && last?.key === key) last.items.push(item);
+    else groups.push({ key, items: [item] });
+  }
+  return groups;
+}
+
 export default function LogSession({
-  sessions, blockSessions, blockNumber, scheme = 'legacy36', gyms, currentGymId, customExercises,
+  sessions, blockSessions, blockNumber, scheme = 'legacy36', calibrate = false, gyms, currentGymId, customExercises,
   onSave, onCancel, onChangeGym, onManageGyms, onAddCustomExercise
 }) {
   const ctx = useMemo(
-    () => getNextSessionContext(sessions, blockSessions, scheme),
-    [sessions, blockSessions, scheme]
+    () => getNextSessionContext(sessions, blockSessions, scheme, undefined, { calibrate }),
+    [sessions, blockSessions, scheme, calibrate]
   );
   const nextSessionNum = ctx.sessionNumber;
   // Drafts are keyed on position in the block, re-entry sessions included.
   const ordinal = ctx.ordinal;
   const sessionType = getSessionType(ctx.rotationIndex);
-  const sessionInfo = PROGRAM[sessionType];
+  const sessionInfo = programFor(scheme)[sessionType];
   const [reentry, setReentry] = useState(!!ctx.reentry);
+  // Pre-session check-in (Revision 3): back stiffness 0–10, McGill Big 3 on
+  // lower days, and when the session started (first thing entered).
+  const [backScore, setBackScore] = useState(null);
+  const [mcgill, setMcgill] = useState(false);
+  const [startedAt, setStartedAt] = useState(null);
+  const isR3 = scheme === 'r3';
+  const isLowerDay = sessionInfo?.prep === 'mcgill';
+  const band = backBand(backScore);
+  const backFlag = isR3 && isLowerDay && (band === 'amber' || band === 'red');
   const phaseName = getPhaseName(nextSessionNum, scheme);
-  const rir = getPhaseRIR(nextSessionNum, scheme, { reentry });
-  const phaseTarget = getPhaseRIR(nextSessionNum, scheme);
+  const rirSummary = getPhaseRIRSummary(nextSessionNum, scheme, { reentry, short: true });
+  const targetFor = useCallback(tier => getPhaseRIR(nextSessionNum, scheme, { tier }), [nextSessionNum, scheme]);
+  const tierLabel = tier => getPhaseRIR(nextSessionNum, scheme, { reentry, tier }).label;
   const warnings = getSessionWarnings(nextSessionNum, scheme, { reentry });
   const deload = !reentry && isDeload(nextSessionNum, scheme);
   const lightOrDeload = !reentry && (isLightWeek(nextSessionNum, scheme) || deload);
-  const progressionMode = reentry ? 'reentry' : (scheme === 'b24' && deload ? 'deload' : 'normal');
+  const progressionMode = reentry ? 'reentry'
+    : (isModern(scheme) && deload ? 'deload'
+    : (ctx.calibration ? 'calibration' : 'normal'));
   const activeExercises = useMemo(
     () => getActiveExercises(sessionType, nextSessionNum, scheme),
     [sessionType, nextSessionNum, scheme]
   );
-  const setCountFor = useCallback(
-    ex => (reentry ? Math.min(REENTRY.sets, ex.maxSets ?? REENTRY.sets) : ex.setCount),
-    [reentry]
-  );
+  // Sets for a slot, given what is selected in it: re-entry is always 3, an
+  // alternate can cap it (the Nordic trial is 2), and on an amber back day the
+  // rehab back extension drops to 2.
+  const setCountFor = useCallback((ex, exerciseId = null) => {
+    let n = reentry ? Math.min(REENTRY.sets, ex.maxSets ?? REENTRY.sets) : ex.setCount;
+    const pick = exerciseId && exerciseId !== ex.id ? findExerciseDef(exerciseId, customExercises) : null;
+    if (pick?.maxSets) n = Math.min(n, pick.maxSets);
+    if (backFlag && ex.tier === 'rehab') n = Math.min(n, 2);
+    return n;
+  }, [reentry, customExercises, backFlag]);
 
   const [gymId, setGymId] = useState(currentGymId ?? null);
   const [exerciseStates, setExerciseStates] = useState(() => activeExercises.map(ex => ({
@@ -168,6 +199,9 @@ export default function LogSession({
           prevGym.current = draftGym;
           setAddedOptional(Array.isArray(draft.addedOptional) ? draft.addedOptional : []);
           if (typeof draft.reentry === 'boolean') setReentry(draft.reentry);
+          if (draft.backScore != null) setBackScore(draft.backScore);
+          if (draft.mcgill) setMcgill(true);
+          if (draft.startedAt) setStartedAt(draft.startedAt);
           setRestored(hasOwnInput(states, draft.note ?? ''));
         } else {
           setExerciseStates(makeStates(activeExercises, sessions, currentGymId ?? null, customExercises, setCountFor));
@@ -198,7 +232,7 @@ export default function LogSession({
         ...ex,
         exerciseId: id,
         substitutedFor: id !== slot.id ? slot.id : null,
-        sets: prefillSets(sessions, id, gymId, setCountFor(slot))
+        sets: prefillSets(sessions, id, gymId, setCountFor(slot, id))
       };
     }));
   }, [gymId, hydrated, sessions, activeExercises, customExercises, setCountFor]);
@@ -211,9 +245,39 @@ export default function LogSession({
     setExerciseStates(prev => prev.map((ex, i) => {
       if (!isUntouched(ex.sets)) return ex;
       const slot = activeExercises[i];
-      return slot ? { ...ex, sets: prefillSets(sessions, ex.exerciseId, gymId, setCountFor(slot)) } : ex;
+      return slot ? { ...ex, sets: prefillSets(sessions, ex.exerciseId, gymId, setCountFor(slot, ex.exerciseId)) } : ex;
     }));
   }, [reentry, hydrated, sessions, activeExercises, gymId, setCountFor]);
+
+  // An amber back score on a lower day takes the back extension to 2 sets
+  // (and a better score puts the third back), for cards not yet typed into.
+  const prevBackFlag = useRef(backFlag);
+  useEffect(() => {
+    if (!hydrated || prevBackFlag.current === backFlag) return;
+    prevBackFlag.current = backFlag;
+    setExerciseStates(prev => prev.map((ex, i) => {
+      const slot = activeExercises[i];
+      if (!slot || slot.tier !== 'rehab' || !isUntouched(ex.sets)) return ex;
+      return { ...ex, sets: prefillSets(sessions, ex.exerciseId, gymId, setCountFor(slot, ex.exerciseId)) };
+    }));
+  }, [backFlag, hydrated, sessions, activeExercises, gymId, setCountFor]);
+
+  // The session clock starts with the first thing you enter, not when the
+  // screen is opened (it is often opened at home to look ahead).
+  useEffect(() => {
+    if (!hydrated || startedAt) return;
+    if (backScore != null || mcgill || hasOwnInput(exerciseStates, note)) {
+      setStartedAt(new Date().toISOString());
+    }
+  }, [hydrated, startedAt, backScore, mcgill, exerciseStates, note]);
+
+  const [clockNow, setClockNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!startedAt) return;
+    const id = setInterval(() => setClockNow(Date.now()), 15000);
+    return () => clearInterval(id);
+  }, [startedAt]);
+  const elapsedMin = startedAt ? Math.max(0, Math.floor((clockNow - new Date(startedAt).getTime()) / 60000)) : null;
 
   const buildDraft = useCallback(() => ({
     id: draftId(blockNumber, ordinal),
@@ -225,17 +289,20 @@ export default function LogSession({
     updatedAt: new Date().toISOString(),
     note,
     reentry,
+    backScore,
+    mcgill,
+    startedAt,
     addedOptional,
     exerciseStates: exerciseStates.map((ex, i) => ({
       ...ex,
       originalId: activeExercises[i]?.id ?? ex.exerciseId
     }))
-  }), [blockNumber, ordinal, nextSessionNum, gymId, sessionType, note, reentry, addedOptional, exerciseStates, activeExercises]);
+  }), [blockNumber, ordinal, nextSessionNum, gymId, sessionType, note, reentry, backScore, mcgill, startedAt, addedOptional, exerciseStates, activeExercises]);
 
   const { status: draftStatus, savedAt } = useDraftAutosave(
     hydrated && !saving,
     buildDraft,
-    [exerciseStates, note, gymId, addedOptional, reentry]
+    [exerciseStates, note, gymId, addedOptional, reentry, backScore, mcgill, startedAt]
   );
 
   const updateSet = useCallback((exIdx, setIdx, field, value) => {
@@ -277,7 +344,14 @@ export default function LogSession({
       return;
     }
     const currentIds = exerciseStates.map((es, i) => (i === exIdx ? newId : es.exerciseId));
-    if (newId !== activeExercises[exIdx].id) {
+    if (isR3 && newId !== activeExercises[exIdx].id && isAxialExercise(newId, customExercises)) {
+      // Revision 3 has no heavy spinal loading at all this block. Say so, but
+      // leave the call to you (your own exercises can be flagged generously).
+      setAxialWarning(
+        `${findExerciseName(newId, customExercises)} is flagged as a heavy spinal load. ` +
+        `Block 5 has no heavy spinal loading while the back rehab runs; only use it if your back is green today.`
+      );
+    } else if (!isR3 && newId !== activeExercises[exIdx].id) {
       // Custom exercises flagged as heavy spinal load count here too.
       if (axialViolation(currentIds, exIdx, newId, customExercises)) {
         setAxialWarning(
@@ -287,7 +361,7 @@ export default function LogSession({
         return;
       }
     }
-    setAxialWarning(null);
+    if (!(isR3 && isAxialExercise(newId, customExercises))) setAxialWarning(null);
     setExerciseStates(prev =>
       prev.map((ex, i) => {
         if (i !== exIdx) return ex;
@@ -295,7 +369,7 @@ export default function LogSession({
         // A different exercise means different numbers — re-prefill from the
         // new exercise's own history, unless the user has already typed.
         const sets = isUntouched(ex.sets)
-          ? prefillSets(sessions, newId, gymId, setCountFor(activeExercises[i]))
+          ? prefillSets(sessions, newId, gymId, setCountFor(activeExercises[i], newId))
           : ex.sets;
         return {
           ...ex,
@@ -305,7 +379,7 @@ export default function LogSession({
         };
       })
     );
-  }, [exerciseStates, activeExercises, sessions, gymId, customExercises, setCountFor]);
+  }, [exerciseStates, activeExercises, sessions, gymId, customExercises, setCountFor, isR3]);
 
   // Creating an exercise from inside a session: save it, then select it in the
   // slot that asked for it — subject to the same axial guardrail as any swap.
@@ -314,7 +388,7 @@ export default function LogSession({
     if (!created) return;
     setAddingFor(null);
     const currentIds = exerciseStates.map((es, i) => (i === exIdx ? created.id : es.exerciseId));
-    if (axialViolation(currentIds, exIdx, created.id, [...customExercises, created])) {
+    if (!isR3 && axialViolation(currentIds, exIdx, created.id, [...customExercises, created])) {
       setAxialWarning(
         `${created.name} is saved to your exercises, but it is a heavy spinal load and cannot go ` +
         `here — that would put two of them in the first 3 exercises. Pick it in a later slot.`
@@ -326,11 +400,11 @@ export default function LogSession({
       if (i !== exIdx) return ex;
       const originalId = activeExercises[i].id;
       const sets = isUntouched(ex.sets)
-        ? prefillSets(sessions, created.id, gymId, setCountFor(activeExercises[i]))
+        ? prefillSets(sessions, created.id, gymId, setCountFor(activeExercises[i], created.id))
         : ex.sets;
       return { ...ex, exerciseId: created.id, substitutedFor: originalId, sets };
     }));
-  }, [onAddCustomExercise, exerciseStates, customExercises, activeExercises, sessions, gymId, setCountFor]);
+  }, [onAddCustomExercise, exerciseStates, customExercises, activeExercises, sessions, gymId, setCountFor, isR3]);
 
   // Optional exercises are not part of the session until you choose them.
   // Dropping one clears anything typed into it, so it cannot be saved by accident.
@@ -370,6 +444,9 @@ export default function LogSession({
     if (skipped > 0) {
       points.push(`• ${skipped} exercise${skipped > 1 ? 's have' : ' has'} no reps entered — recorded as not done.`);
     }
+    if (isR3 && backScore == null) {
+      points.push('• Back stiffness not recorded — the reviews at sessions 12 and 24 run on it.');
+    }
     if (unconfirmed > 0) {
       points.push(`• ${unconfirmed} set${unconfirmed > 1 ? 's' : ''} still show${unconfirmed > 1 ? '' : 's'} last time's numbers, untouched — saved as performed.`);
     }
@@ -386,8 +463,15 @@ export default function LogSession({
       type: sessionType,
       date: localDate(),
       note,
-      kind: reentry ? 'reentry' : (deload && scheme === 'b24' ? 'deload' : 'normal'),
+      kind: reentry ? 'reentry' : (deload && isModern(scheme) ? 'deload' : 'normal'),
       ...(reentry ? { reentry: true, reentryIndex: ctx.reentry?.index ?? 1 } : {}),
+      ...(ctx.calibration ? { calibration: true } : {}),
+      ...(backScore != null ? { backScore: Number(backScore) } : {}),
+      ...(mcgill ? { prep: { mcgill: true } } : {}),
+      ...(startedAt ? {
+        startedAt,
+        durationMin: Math.max(1, Math.round((Date.now() - new Date(startedAt).getTime()) / 60000))
+      } : {}),
       exercises
     };
     try {
@@ -399,13 +483,16 @@ export default function LogSession({
       setSaveError('Save failed — your entries are still stored as a draft. Try again.');
       setSaving(false);
     }
-  }, [blockNumber, nextSessionNum, ordinal, gymId, sessionType, note, exerciseStates, onSave, reentry, deload, scheme, ctx]);
+  }, [blockNumber, nextSessionNum, ordinal, gymId, sessionType, note, exerciseStates, onSave, reentry, deload, scheme, ctx, isR3, backScore, mcgill, startedAt]);
 
   const handleDiscardDraft = useCallback(async () => {
     if (!confirm('Discard the entries typed for this session? This cannot be undone.')) return;
     await deleteDraft(blockNumber, ordinal);
     setExerciseStates(makeStates(activeExercises, sessions, gymId, customExercises, setCountFor));
     setNote('');
+    setBackScore(null);
+    setMcgill(false);
+    setStartedAt(null);
     setRestored(false);
   }, [blockNumber, ordinal, activeExercises, sessions, gymId, customExercises, setCountFor]);
 
@@ -421,15 +508,32 @@ export default function LogSession({
   const coreExercises = indexed.filter(({ ex }) => !ex.optional);
   const optionalExercises = indexed.filter(({ ex }) => ex.optional);
 
+  const labels = slotLabels(activeExercises);
+  const estimate = isR3
+    ? estimateMinutes(activeExercises, {
+        setCountFor: ex => (lightOrDeload ? 2 : setCountFor(ex)),
+        restOf: restFor,
+        warmupMinutes: warmupMinutesFor(sessionInfo)
+      })
+    : null;
+  const holdIncrease = backFlag
+    ? (band === 'red'
+        ? 'your back scored above 5 today — hold every lower-body load, and stop anything that hurts.'
+        : 'your back is amber today (4–5) — hold lower-body loads until it scores 3 or less.')
+    : null;
+
   const renderExerciseCard = (ex, exIdx) => {
     const exState = exerciseStates[exIdx];
     if (!exState) return null;
+    const selectedDef = findExerciseDef(exState.exerciseId, customExercises) ?? ex;
+    const tier = selectedDef.tier ?? ex.tier;
     // Every exercise — slot, built-in alternate or custom — is progressed on
     // its own history, so the hint follows whatever is selected.
-    const setCount = lightOrDeload ? 2 : setCountFor(ex);
+    const setCount = lightOrDeload ? 2 : setCountFor(ex, exState.exerciseId);
     const prog = getProgressionInstruction(sessions, exState.exerciseId, {
       gymId, gyms, custom: customExercises, setCount,
-      target: phaseTarget, mode: progressionMode
+      target: targetFor(tier), mode: progressionMode,
+      holdIncrease: !ex.isUpper ? holdIncrease : null
     });
     const stall = progressionMode === 'normal'
       ? getStall(sessions, exState.exerciseId, { gymId, custom: customExercises })
@@ -439,9 +543,10 @@ export default function LogSession({
     const showSource = sourceLabel && exState.sets.some(s => s.prefilled);
     // Your own exercises appear only in the slots you've used them in (plus
     // whatever is selected), so the list isn't padded with every custom lift.
+    const keys = slotKeys(ex);
     const usedHere = new Set(
       sessions.flatMap(s => (s.exercises ?? [])
-        .filter(e => e.substitutedFor === ex.id)
+        .filter(e => keys.has(e.substitutedFor))
         .map(e => e.exerciseId))
     );
     const picker = pickerOptions(
@@ -455,6 +560,9 @@ export default function LogSession({
     const isSwapped = exState.exerciseId !== ex.id;
     const recent = getRecentPerformances(sessions, exState.exerciseId, 3);
     const restPeriod = restFor(selected);
+    const role = supersetRole(activeExercises, exIdx);
+    const partner = role === 'first' ? exerciseStates[exIdx + 1] : null;
+    const partnerName = partner ? findExerciseName(partner.exerciseId, customExercises) : null;
     const floor = rirFloor(selected);
     const belowFloor = exState.sets
       .map((st, i) => ({ i, rir: String(st.rir).trim() === '' ? null : parseInt(st.rir) }))
@@ -466,12 +574,15 @@ export default function LogSession({
       <section key={ex.id} className="card exercise-card">
         <div className="exercise-card-header">
           <div>
-            <div className="ex-card-name">{selected.name}</div>
+            <div className="ex-card-name">
+              {labels[exIdx] && <span className="slot-label">{labels[exIdx]}</span>}
+              {selected.name}
+            </div>
             <div className="ex-card-meta">
               {setCount} sets ·{' '}
               {selected.repLow ?? ex.repLow}–{selected.repHigh ?? ex.repHigh} reps ·{' '}
-              {rir.label}
-              {scheme === 'b24' && floor > 0 && !reentry && ` · no set below RIR ${floor}`}
+              {tierLabel(tier)}
+              {isModern(scheme) && floor > 0 && !reentry && ` · no set below RIR ${floor}`}
             </div>
             {isSwapped && (
               <div className="ex-card-sub">
@@ -559,10 +670,10 @@ export default function LogSession({
               onChange={e => updateSet(exIdx, setIdx, 'reps', e.target.value)}
             />
             <input
-              className={`set-input${scheme === 'b24' && setIdx < exState.sets.length - 1 ? ' rir-optional' : ''}`}
+              className={`set-input${isModern(scheme) && setIdx < exState.sets.length - 1 ? ' rir-optional' : ''}`}
               type="number"
               inputMode="numeric"
-              placeholder={scheme === 'b24' && setIdx < exState.sets.length - 1 ? '–' : 'RIR'}
+              placeholder={isModern(scheme) && setIdx < exState.sets.length - 1 ? '–' : 'RIR'}
               aria-label={`RIR for set ${setIdx + 1}`}
               value={set.rir}
               onChange={e => updateSet(exIdx, setIdx, 'rir', e.target.value)}
@@ -579,12 +690,16 @@ export default function LogSession({
         <div className="set-controls">
           <button className="btn-ghost-sm" onClick={() => removeSet(exIdx)}>− Set</button>
           <button className="btn-ghost-sm" onClick={() => addSet(exIdx)}>+ Set</button>
-          <button
-            className={`btn-rest${restRunning ? ' running' : ''}`}
-            onClick={() => rest.start(exState.exerciseId, selected.name, restPeriod.min)}
-          >
-            {restRunning ? 'Restart rest' : `Rest ${restRangeLabel(restPeriod)}`}
-          </button>
+          {role === 'first' ? (
+            <span className="superset-next">No rest · straight to {labels[exIdx + 1]} {partnerName}</span>
+          ) : (
+            <button
+              className={`btn-rest${restRunning ? ' running' : ''}`}
+              onClick={() => rest.start(exState.exerciseId, role === 'last' ? `${labels[exIdx - 1]}/${labels[exIdx]} pair` : selected.name, restPeriod.min)}
+            >
+              {restRunning ? 'Restart rest' : `${role === 'last' ? 'Rest after pair' : 'Rest'} ${restRangeLabel(restPeriod)}`}
+            </button>
+          )}
         </div>
 
         {noteOpen ? (
@@ -647,8 +762,13 @@ export default function LogSession({
         <div className="header-center">
           <div className="session-header-name">{sessionInfo.name}</div>
           <div className="session-header-sub">
-            {reentry ? `Re-entry · before session ${nextSessionNum}` : `Session ${nextSessionNum} · ${phaseName}`} · {rir.label}
+            {reentry ? `Re-entry · before session ${nextSessionNum}` : `Session ${nextSessionNum} · ${phaseName}`} · {rirSummary}
           </div>
+          {isR3 && (
+            <div className="session-header-clock">
+              {elapsedMin != null ? `${elapsedMin} of ~${estimate} min` : `about ${estimate} min`}
+            </div>
+          )}
         </div>
         <button className="btn-primary" onClick={handleSave} disabled={saving}>
           {saving ? 'Saving…' : 'Save'}
@@ -687,7 +807,7 @@ export default function LogSession({
           </div>
         </section>
 
-        {scheme === 'b24' && (
+        {isModern(scheme) && (
           <label className="reentry-toggle">
             <input
               type="checkbox"
@@ -713,11 +833,75 @@ export default function LogSession({
           </div>
         ))}
 
-        {axialWarning && (
-          <div className="alert alert-danger">{axialWarning}</div>
+        {ctx.calibration && !reentry && (
+          <div className="alert alert-info">
+            Calibration: first {sessionInfo.name} of the block. Carried-over lifts at your last load,
+            new ones at a load you can do for 3 sets with about 3 reps in reserve.
+          </div>
         )}
 
-        {coreExercises.map(({ ex, exIdx }) => renderExerciseCard(ex, exIdx))}
+        {isR3 && (
+          <section className="card checkin-card">
+            <div className="note-label">Back stiffness right now (0–10)</div>
+            <div className="back-score-buttons" role="radiogroup" aria-label="Back stiffness 0 to 10">
+              {Array.from({ length: 11 }, (_, n) => (
+                <button
+                  key={n}
+                  role="radio"
+                  aria-checked={backScore === n}
+                  className={`back-score-btn back-${backBand(n)}${backScore === n ? ' selected' : ''}`}
+                  onClick={() => setBackScore(backScore === n ? null : n)}
+                >
+                  {n}
+                </button>
+              ))}
+            </div>
+            {backFlag && band === 'amber' && (
+              <div className="alert alert-warn checkin-alert">
+                Amber: hold progression on lower-body lifts today and do 2 sets of back extensions.
+                Everything else as normal.
+              </div>
+            )}
+            {band === 'red' && (
+              <div className="alert alert-danger checkin-alert">
+                Red: stop any exercise that hurts (above 5/10 or sharp pain). See a GP or physio promptly
+                if pain, numbness or tingling travels into a leg, a leg feels weak, or pain wakes you at night.
+              </div>
+            )}
+
+            {sessionInfo.warmup && (
+              <div className="checkin-warmup">
+                <span className="note-label">Warm-up</span> {sessionInfo.warmup}
+              </div>
+            )}
+            {isLowerDay && (
+              <label className="mcgill-toggle">
+                <input type="checkbox" checked={mcgill} onChange={e => setMcgill(e.target.checked)} />
+                <span>
+                  McGill Big 3 done
+                  <span className="mcgill-dose">
+                    {MCGILL_BIG_3.map(x => `${x.name} ${x.dose}`).join(' · ')}
+                  </span>
+                </span>
+              </label>
+            )}
+          </section>
+        )}
+
+        {axialWarning && (
+          <div className={`alert ${isR3 ? 'alert-warn' : 'alert-danger'}`}>{axialWarning}</div>
+        )}
+
+        {groupSupersets(coreExercises).map(group => (
+          group.key ? (
+            <div key={`ss-${group.items[0].exIdx}`} className="superset-group">
+              <div className="superset-label">
+                Superset {group.items.map(({ exIdx }) => labels[exIdx]).join(' + ')} · alternate sets, rest after the pair
+              </div>
+              {group.items.map(({ ex, exIdx }) => renderExerciseCard(ex, exIdx))}
+            </div>
+          ) : group.items.map(({ ex, exIdx }) => renderExerciseCard(ex, exIdx))
+        ))}
 
         {optionalExercises.length > 0 && (
           <section className="optional-block">

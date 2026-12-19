@@ -841,3 +841,93 @@ button:focus-visible { outline: 2px solid var(--accent2); outline-offset: 2px; }
 .ps-date { color: var(--text2); }
 .ps-gym { grid-column: 2; color: var(--text3); font-size: 0.72rem; }
 .progress-intro { margin: 0 4px; }
+
+/* ---------- Revision 3 ---------- */
+
+.slot-label {
+  display: inline-block;
+  min-width: 26px;
+  margin-right: 6px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--bg3);
+  color: var(--text2);
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-align: center;
+  vertical-align: 1px;
+}
+
+.session-estimate,
+.session-header-clock { font-size: 0.8rem; color: var(--text2); margin-top: 2px; }
+
+/* Supersets: one bordered group, rest only after the pair */
+.superset-group {
+  border: 1px solid #2a3a66;
+  border-radius: var(--radius);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  background: #11162b;
+}
+.superset-group > .card { margin: 0; }
+.superset-label { font-size: 0.8rem; font-weight: 600; color: var(--info); padding: 2px 4px; }
+.superset-next {
+  flex: 1;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.8rem;
+  color: var(--info);
+  border: 1px dashed #2a3a66;
+  border-radius: var(--radius-sm);
+  padding: 0 8px;
+  text-align: center;
+}
+
+/* Pre-session check-in */
+.checkin-card { display: flex; flex-direction: column; gap: 10px; }
+.back-score-buttons { display: grid; grid-template-columns: repeat(11, 1fr); gap: 4px; }
+.back-score-btn {
+  min-height: 40px;
+  border-radius: 8px;
+  border: 1px solid var(--bg3);
+  background: var(--bg4);
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+.back-score-btn.back-green { border-color: #1f4d33; }
+.back-score-btn.back-amber { border-color: #4a3a00; }
+.back-score-btn.back-red { border-color: #5a2020; }
+.back-score-btn.selected.back-green { background: #14532d; border-color: var(--success); }
+.back-score-btn.selected.back-amber { background: #4a3a00; border-color: var(--warn); }
+.back-score-btn.selected.back-red { background: #5a1a1a; border-color: var(--danger); }
+.checkin-alert { margin: 0; }
+.checkin-warmup { font-size: 0.85rem; color: var(--text2); line-height: 1.4; }
+.checkin-warmup .note-label { display: inline; margin-right: 4px; }
+.mcgill-toggle { display: flex; gap: 10px; align-items: flex-start; font-size: 0.95rem; }
+.mcgill-toggle input { margin-top: 2px; width: 20px; height: 20px; accent-color: var(--success); flex-shrink: 0; }
+.mcgill-dose { display: block; font-size: 0.8rem; color: var(--text2); margin-top: 2px; line-height: 1.4; }
+
+/* Dashboard back and session-length card */
+.review-card { display: flex; flex-direction: column; gap: 8px; }
+.back-score-strip { display: flex; flex-wrap: wrap; gap: 4px; }
+.back-chip {
+  min-width: 28px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  text-align: center;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+.back-chip.back-green { background: #14532d; color: var(--success); }
+.back-chip.back-amber { background: #4a3a00; color: var(--warn); }
+.back-chip.back-red { background: #5a1a1a; color: var(--danger); }
+.review-line { font-size: 0.85rem; line-height: 1.4; }
+.review-good { color: var(--success); }
+.review-bad { color: var(--warn); }
+
+.session-checkin-line { font-size: 0.85rem; color: var(--text2); margin: 4px 0 8px; }

@@ -147,7 +147,7 @@ export async function getCurrentBlockNumber() {
  * Archives the current block and opens the next one. Nothing is deleted —
  * previous sessions keep their blockNumber and stay browsable in History.
  */
-export async function startNewBlock(name) {
+export async function startNewBlock(name, { scheme = 'r3', calibrate = true } = {}) {
   const db = await getDB();
   const current = await getCurrentBlockNumber();
   // Local date, not UTC (UTC dates Brisbane mornings as the previous day).
@@ -163,14 +163,16 @@ export async function startNewBlock(name) {
     name: currentRecord?.name ?? null
   });
   const next = current + 1;
-  // Blocks from here on use the 24-session Revision 2 structure. Older blocks
-  // have no scheme and keep reading as the original 36-session plan.
+  // New blocks run Revision 3 ('r3'). A block opened on a new program
+  // calibrates: the first session of each type sets the baseline at RIR 3.
+  // Older blocks keep their own scheme ('b24', or none = original 36-session).
   await tx.objectStore(BLOCKS).put({
     number: next,
     startedAt: today,
     endedAt: null,
     name: name?.trim() || null,
-    scheme: 'b24'
+    scheme,
+    ...(calibrate ? { calibrate: true } : {})
   });
   await tx.objectStore(META).put({ key: 'currentBlock', value: next });
   await tx.done;

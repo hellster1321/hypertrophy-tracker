@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { PROGRAM } from '../data/program.js';
+import { sessionInfoFor } from '../lib/programs.js';
 import { getPhaseName, schemeOf, blockLength } from '../lib/session.js';
 import { sessionsInBlock, sortNewestFirst, blockLabel, blockDateRange } from '../lib/blocks.js';
 import { findExerciseName } from '../lib/catalog.js';
@@ -59,7 +59,7 @@ export default function History({ sessions, blocks, currentBlock, gyms, customEx
         )}
 
         {visible.map(s => {
-          const sInfo = PROGRAM[s.type];
+          const sInfo = sessionInfoFor(s.type, scheme);
           const isOpen = expanded === s.id;
           return (
             <div key={s.id} className="card history-card">
@@ -106,6 +106,16 @@ export default function History({ sessions, blocks, currentBlock, gyms, customEx
 
                   {s.note && (
                     <p className="session-note">📝 {s.note}</p>
+                  )}
+
+                  {(s.backScore != null || s.durationMin != null || s.prep?.mcgill) && (
+                    <p className="session-checkin-line">
+                      {[
+                        s.backScore != null && `Back ${s.backScore}/10`,
+                        s.prep?.mcgill && 'McGill Big 3 done',
+                        s.durationMin != null && `${s.durationMin} min`
+                      ].filter(Boolean).join(' · ')}
+                    </p>
                   )}
 
                   {s.exercises?.map(ex => {

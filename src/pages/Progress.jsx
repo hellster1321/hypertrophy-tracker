@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
-import { PROGRAM, SESSION_TYPES } from '../data/program.js';
-import { exerciseSeries, loggedExercises, metricFor, prioritySetsByWeek, PRIORITY_TARGETS } from '../lib/stats.js';
+import { SESSION_TYPES } from '../data/program.js';
+import { ALL_PROGRAMS } from '../lib/programs.js';
+import { exerciseSeries, loggedExercises, metricFor, prioritySetsByWeek, PRIORITY_TARGETS, PRIORITY_LABELS } from '../lib/stats.js';
 import { getStall } from '../lib/progression.js';
 import { summariseSets, gymName } from '../lib/prefill.js';
 import { Sparkline, TimeChart, WeekBars } from '../components/Charts.jsx';
@@ -51,10 +52,7 @@ export default function Progress({ sessions, gyms, currentGym, customExercises =
 function PriorityCard({ sessions, customExercises }) {
   const weeks = useMemo(() => prioritySetsByWeek(sessions, 8, customExercises), [sessions, customExercises]);
   const thisWeek = weeks[weeks.length - 1];
-  const rows = [
-    { key: 'biceps', label: 'Biceps' },
-    { key: 'forearms', label: 'Forearms' }
-  ];
+  const rows = Object.keys(PRIORITY_TARGETS).map(key => ({ key, label: PRIORITY_LABELS[key] }));
   return (
     <section className="card" id="priority-muscles">
       <h2 className="card-title">Priority muscles · direct sets per week</h2>
@@ -83,14 +81,16 @@ function ExerciseList({ sessions, gyms, currentGym, customExercises, onSelect })
     const list = loggedExercises(sessions, customExercises).filter(x => x.def && !x.def.retired);
     const slotOrder = id => {
       for (const t of SESSION_TYPES) {
-        const i = PROGRAM[t].exercises.findIndex(e => e.id === id || e.alternates?.some(a => a.id === id));
-        if (i >= 0) return i;
+        for (const program of ALL_PROGRAMS) {
+          const i = program[t].exercises.findIndex(e => e.id === id || e.alternates?.some(a => a.id === id));
+          if (i >= 0) return i;
+        }
       }
       return 99;
     };
     return SESSION_TYPES.map(t => ({
       type: t,
-      name: PROGRAM[t].name,
+      name: ALL_PROGRAMS[0][t].name,
       items: list
         .filter(x => x.type === t)
         .sort((a, b) => slotOrder(a.id) - slotOrder(b.id) || b.count - a.count)

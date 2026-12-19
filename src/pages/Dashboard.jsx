@@ -1,11 +1,13 @@
 import { useState, useRef } from 'react';
-import { getSessionType, getPhaseName, getPhaseNumber, getPhaseRIR, getActiveExercises, getSessionWarnings, isLightWeek, isDeload, getNextSessionContext, REENTRY } from '../lib/session.js';
+import { getSessionType, getPhaseName, getPhaseNumber, getPhaseRIR, getPhaseRIRSummary, getActiveExercises, getSessionWarnings, isLightWeek, isDeload, getNextSessionContext, REENTRY, isModern, slotLabels, estimateMinutes, warmupMinutesFor } from '../lib/session.js';
 import { getProgressionInstruction, getStall } from '../lib/progression.js';
 import { blockLabel, sortNewestFirst } from '../lib/blocks.js';
 import { findExerciseName, findExerciseDef } from '../lib/catalog.js';
 import { defaultExerciseForSlot } from '../lib/prefill.js';
-import { PROGRAM } from '../data/program.js';
+import { programFor, sessionInfoFor } from '../lib/programs.js';
+import { restFor } from '../lib/rest.js';
 import ConsistencyCard from '../components/ConsistencyCard.jsx';
+import BackReviewCard from '../components/BackReviewCard.jsx';
 
 // A draft only counts as "in progress" once something has actually been typed.
 function draftHasContent(draft) {
@@ -20,29 +22,39 @@ function draftHasContent(draft) {
 }
 
 export default function Dashboard({
-  sessions, blockSessions, blocks, currentBlock, gyms, currentGym, customExercises, activeDraft, scheme = 'legacy36',
+  sessions, blockSessions, blocks, currentBlock, gyms, currentGym, customExercises, activeDraft, scheme = 'legacy36', calibrate = false,
   onChangeGym, onManageGyms, onManageExercises, onStartSession, onViewHistory, onViewProgress, onExport, onImport, onStartNewBlock
 }) {
   const [expandedSession, setExpandedSession] = useState(null);
   const importRef = useRef(null);
 
-  const ctx = getNextSessionContext(sessions, blockSessions, scheme);
+  const ctx = getNextSessionContext(sessions, blockSessions, scheme, undefined, { calibrate });
   const completedCount = ctx.sessionNumber - 1;
   const nextSessionNum = ctx.sessionNumber;
   const blockComplete = ctx.complete;
   const reentry = !!ctx.reentry && !ctx.lateBreak;
 
   const sessionType = getSessionType(ctx.rotationIndex);
-  const sessionInfo = PROGRAM[sessionType];
+  const sessionInfo = programFor(scheme)[sessionType];
   const phaseName = getPhaseName(nextSessionNum, scheme);
   const phaseNum = getPhaseNumber(nextSessionNum, scheme);
-  const rir = getPhaseRIR(nextSessionNum, scheme, { reentry });
-  const phaseTarget = getPhaseRIR(nextSessionNum, scheme);
+  const rirSummary = getPhaseRIRSummary(nextSessionNum, scheme, { reentry });
+  const targetFor = tier => getPhaseRIR(nextSessionNum, scheme, { tier });
   const warnings = getSessionWarnings(nextSessionNum, scheme, { reentry });
   const activeExercises = getActiveExercises(sessionType, nextSessionNum, scheme, { reentry });
   const deload = !reentry && isDeload(nextSessionNum, scheme);
   const lightOrDeload = !reentry && (isLightWeek(nextSessionNum, scheme) || deload);
-  const mode = reentry ? 'reentry' : (scheme === 'b24' && deload ? 'deload' : 'normal');
+  const mode = reentry ? 'reentry'
+    : (isModern(scheme) && deload ? 'deload'
+    : (ctx.calibration ? 'calibration' : 'normal'));
+  const labels = slotLabels(activeExercises);
+  const estimate = scheme === 'r3'
+    ? estimateMinutes(activeExercises, {
+        setCountFor: ex => (lightOrDeload ? 2 : ex.setCount),
+        restOf: restFor,
+        warmupMinutes: warmupMinutesFor(sessionInfo)
+      })
+    : null;
 
   const phaseProgress = Math.min(100, (completedCount / ctx.length) * 100);
   const hasDraft = draftHasContent(activeDraft);
@@ -80,10 +92,26 @@ export default function Dashboard({
           <div className="progress-bar-track">
             <div className="progress-bar-fill" style={{ width: `${phaseProgress}%` }} />
           </div>
-          <div className="phase-sub">{!blockComplete && `Phase ${phaseNum} · Target ${rir.label}`}</div>
+          <div className="phase-sub">{!blockComplete && `Phase ${phaseNum} · ${rirSummary}`}</div>
         </section>
 
+        {scheme !== 'r3' && !blockComplete && (
+          <div className="alert alert-info">
+            <div>
+              Revision 3 is ready. Start Block {currentBlock + 1} to switch: shorter sessions,
+              no heavy spinal loading, supersets for arms, and back rehab built in.
+            </div>
+            <button className="btn-primary mt-1" onClick={onStartNewBlock}>
+              Start Block {currentBlock + 1} on Revision 3
+            </button>
+          </div>
+        )}
+
         <ConsistencyCard sessions={sessions} onOpenProgress={onViewProgress} />
+
+        {scheme === 'r3' && (
+          <BackReviewCard blockSessions={blockSessions} completedCount={completedCount} />
+        )}
 
         {blockComplete ? (
           <section className="card">
@@ -115,6 +143,13 @@ export default function Dashboard({
                   : 'Second re-entry session.'}
                 {' '}Next up is re-entry {ctx.reentry.index} of {REENTRY.count}: 3 sets, previous loads,
                 RIR 3. It doesn’t count towards the block. You can switch it off when logging.
+              </div>
+            )}
+
+            {ctx.calibration && !reentry && (
+              <div className="alert alert-info">
+                Calibration: first {sessionInfo.name} of the block. Carried-over lifts at your last
+                load, new ones at a load you can do for 3 sets with about 3 reps in reserve.
               </div>
             )}
 
@@ -157,6 +192,7 @@ export default function Dashboard({
                 <div>
                   <div className="session-type-label">{hasDraft ? 'In Progress' : 'Next Session'}</div>
                   <div className="session-name">{sessionInfo.name} <span className="session-sub">— {sessionInfo.subtitle}</span></div>
+                  {estimate != null && <div className="session-estimate">About {estimate} min</div>}
                 </div>
                 <button className="btn-primary" onClick={onStartSession}>
                   {hasDraft ? 'Resume' : 'Start'}
@@ -164,13 +200,13 @@ export default function Dashboard({
               </div>
 
               <ul className="exercise-preview-list">
-                {activeExercises.map(ex => {
+                {activeExercises.map((ex, i) => {
                   // Preview what you will actually do here: the slot's usual pick at this gym.
                   const pickId = defaultExerciseForSlot(sessions, ex, currentGym, customExercises);
                   const prog = getProgressionInstruction(sessions, pickId, {
                     gymId: currentGym, gyms, custom: customExercises,
                     setCount: lightOrDeload ? 2 : ex.setCount,
-                    target: phaseTarget, mode
+                    target: targetFor((findExerciseDef(pickId, customExercises) ?? ex).tier ?? ex.tier), mode
                   });
                   const stall = mode === 'normal'
                     ? getStall(sessions, pickId, { gymId: currentGym, custom: customExercises })
@@ -179,6 +215,7 @@ export default function Dashboard({
                     <li key={ex.id} className={`exercise-preview-item${ex.optional ? ' is-optional' : ''}`}>
                       <div className="ex-preview-row">
                         <span className="ex-name">
+                          {labels[i] && <span className="slot-label">{labels[i]}</span>}
                           {findExerciseName(pickId, customExercises)}
                           {ex.optional && <span className="optional-tag">optional</span>}
                         </span>
@@ -208,7 +245,7 @@ export default function Dashboard({
             <h2 className="card-title">Recent Sessions</h2>
             <ul className="history-list">
               {recent.map(s => {
-                const sInfo = PROGRAM[s.type];
+                const sInfo = sessionInfoFor(s.type, scheme);
                 const isExpanded = expandedSession === s.id;
                 return (
                   <li key={s.id} className="history-item">

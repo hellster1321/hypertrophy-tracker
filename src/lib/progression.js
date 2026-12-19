@@ -2,12 +2,13 @@ import { sortNewestFirst } from './blocks.js';
 import { gymName } from './prefill.js';
 import { findExerciseDef } from './catalog.js';
 import { rirFloor } from './session.js';
+import { realSets } from './sets.js';
 import { nextLoad, previousLoad, repTargetBeforeJump, loadLabel, equipmentOf, isGymSpecific } from './load.js';
 
 // A set only counts if reps were actually recorded. Weight 0 is legitimate
 // (bodyweight work), but 0 reps means the set was never performed.
-function loggedSets(entry) {
-  return (entry?.sets ?? []).filter(s => (s.reps ?? 0) > 0);
+function loggedSets(entry, def = null) {
+  return realSets(entry?.sets ?? [], def);
 }
 
 // Re-entry and deload sessions are deliberately easy, so they say nothing about
@@ -25,11 +26,12 @@ function countsForProgression(session) {
  */
 export function exposures(sessions, exerciseId, { gymId, sameGymOnly = false } = {}) {
   const here = gymId ?? null;
+  const def = findExerciseDef(exerciseId);
   const out = [];
   for (const session of sortNewestFirst(sessions)) {
     if (!countsForProgression(session)) continue;
     const entry = session.exercises?.find(e => e.exerciseId === exerciseId);
-    const sets = loggedSets(entry);
+    const sets = loggedSets(entry, def);
     if (!sets.length) continue;
     const sameGym = (session.gymId ?? null) === here;
     if (sameGymOnly && !sameGym) continue;
@@ -97,7 +99,8 @@ function floorNote(sets, floor, name) {
  * `mode` is 'normal', 'reentry' or 'deload'.
  */
 export function getProgressionInstruction(sessions, exerciseId, {
-  gymId = null, gyms = [], custom = [], setCount = null, target = null, mode = 'normal'
+  gymId = null, gyms = [], custom = [], setCount = null, target = null, mode = 'normal',
+  holdIncrease = null
 } = {}) {
   const exercise = findExerciseDef(exerciseId, custom);
   if (!exercise) return null;
@@ -109,10 +112,13 @@ export function getProgressionInstruction(sessions, exerciseId, {
   const kind = equipmentOf(exercise);
 
   if (!last) {
+    const bw = kind === 'bodyweight' && !exercise.beltLoaded;
     return {
       action: 'first',
-      headline: `Today: find a load × ${repLow}–${repHigh} reps`,
-      detail: `First time logging ${exercise.name}. Pick a weight you could manage about ${repLow} times, then build reps from there.`,
+      headline: bw ? `Today: ${repLow}–${repHigh} reps, stop at about RIR 3` : `Today: find a load × ${repLow}–${repHigh} reps`,
+      detail: exercise.firstHint
+        ? `First time logging ${exercise.name}. ${exercise.firstHint}`
+        : `First time logging ${exercise.name}. Pick a weight you could manage for 3 sets of about ${repLow} with 3 reps in reserve, then build reps from there.`,
       progressNote: null
     };
   }
@@ -145,6 +151,15 @@ export function getProgressionInstruction(sessions, exerciseId, {
     };
   }
 
+  if (mode === 'calibration') {
+    return {
+      action: 'reentry',
+      headline: `Today: ${formatLoad(weight)} × ${repLow}–${repHigh}, stop at RIR 3`,
+      detail: `Calibration: first session of this type on the new program. Last time ${lastSummary}. Same load, leave 3 reps in the tank; this sets your baseline.`,
+      progressNote: null
+    };
+  }
+
   if (mode === 'deload') {
     const light = weight ? Math.round(weight * 0.6 * 2) / 2 : 0;
     return {
@@ -164,6 +179,43 @@ export function getProgressionInstruction(sessions, exerciseId, {
 
   // Every set at the top of the range — take a real step up.
   if (allTop) {
+    // Rehab work only moves on after the top of the range in more than one
+    // session running (the back extension: 3 × 15 pain-free, twice).
+    const need = exercise.requireTopSessions ?? 1;
+    if (need > 1) {
+      const recent = exposures(sessions, exerciseId, { gymId, sameGymOnly: isGymSpecific(exercise) }).slice(0, need);
+      const streak = recent.length >= need && recent.every(e => {
+        const w = workingWeight(e.sets);
+        const at = setsAt(e.sets, w);
+        return w === weight && at.length >= Math.min(2, e.sets.length) && at.every(s => s.reps >= top);
+      });
+      if (!streak) {
+        return {
+          action: 'hold',
+          headline: `Today: ${formatLoad(weight)} × ${top} on every set`,
+          detail: `Last time ${lastSummary} — at the top. Do it once more pain-free before adding load.`,
+          progressNote: note
+        };
+      }
+    }
+    // Amber back day: no load increases on lower-body work.
+    if (holdIncrease) {
+      return {
+        action: 'hold',
+        headline: `Today: ${formatLoad(weight)} × ${top} — hold`,
+        detail: `Last time ${lastSummary} — you've earned the next step, but ${holdIncrease}`,
+        progressNote: note
+      };
+    }
+    if (!jump.step && exercise.nextRung) {
+      const next = findExerciseDef(exercise.nextRung, custom);
+      return {
+        action: 'increase',
+        headline: `Today: move up to ${next?.name ?? 'the next rung'}`,
+        detail: `Last time ${lastSummary} — every set at ${top}. Pick ${next?.name ?? 'the next rung'} in the exercise menu and aim for ${repLow}–${repLow + 2}.`,
+        progressNote: note
+      };
+    }
     if (!jump.step) {
       return {
         action: 'increase',
@@ -184,7 +236,7 @@ export function getProgressionInstruction(sessions, exerciseId, {
 
   // Set 1 was already harder than the phase target: the load is too heavy.
   const first = last.sets[0];
-  if (target && first?.rir != null && first.rir < target.low && weight > 0) {
+  if (target && !target.rehab && first?.rir != null && first.rir < target.low && weight > 0) {
     const down = previousLoad(exercise, weight);
     return {
       action: 'reduce',

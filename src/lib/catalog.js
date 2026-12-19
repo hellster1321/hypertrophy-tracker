@@ -1,4 +1,5 @@
-import { PROGRAM, AXIAL_IDS, RETIRED_EXERCISES, EXERCISE_EQUIPMENT } from '../data/program.js';
+import { AXIAL_IDS, RETIRED_EXERCISES, EXERCISE_EQUIPMENT } from '../data/program.js';
+import { ALL_PROGRAMS } from './programs.js';
 
 /**
  * One place that knows about every exercise the app can talk about: the built-in
@@ -11,16 +12,16 @@ import { PROGRAM, AXIAL_IDS, RETIRED_EXERCISES, EXERCISE_EQUIPMENT } from '../da
 
 // Built-in alternates only carry an id and a name in program.js. When one is
 // used, the rep range and upper/lower flag come from the slot it replaced.
-function findBuiltIn(id) {
-  for (const session of Object.values(PROGRAM)) {
+function slotIn(program, id) {
+  for (const session of Object.values(program)) {
     const slot = session.exercises.find(e => e.id === id);
     if (slot) return slot;
   }
   return null;
 }
 
-function findAlternateOwner(id) {
-  for (const session of Object.values(PROGRAM)) {
+function alternateIn(program, id) {
+  for (const session of Object.values(program)) {
     for (const slot of session.exercises) {
       const alt = slot.alternates?.find(a => a.id === id);
       if (alt) return { alt, slot };
@@ -29,35 +30,46 @@ function findAlternateOwner(id) {
   return null;
 }
 
-/**
- * Full definition for any exercise id — built-in slot, built-in alternate, or
- * custom. Returns null for an id we have never heard of.
- */
-export function findExerciseDef(id, custom = []) {
-  const builtIn = findBuiltIn(id);
-  if (builtIn) return builtIn;
-
-  const mine = custom.find(e => e.id === id);
-  if (mine) return mine;
-
+function asAlternate({ alt, slot }) {
   // An alternate inherits its slot's rep range and upper/lower flag, unless it
   // declares its own. Equipment is never inherited blindly: a dumbbell bench is
   // not loaded like a barbell bench.
-  const owned = findAlternateOwner(id);
-  if (owned) {
-    const { alt, slot } = owned;
-    const equipment = alt.equipment ?? EXERCISE_EQUIPMENT[alt.id] ?? slot.equipment;
-    return {
-      ...slot,
-      ...alt,
-      equipment,
-      // A lat pulldown in the pull-up slot is not belt-loaded.
-      beltLoaded: alt.beltLoaded ?? (equipment === 'bodyweight' ? !!slot.beltLoaded : false),
-      maxSets: alt.maxSets ?? slot.maxSets,
-      slotId: slot.id,
-      optional: false,
-      alternates: []
-    };
+  const equipment = alt.equipment ?? EXERCISE_EQUIPMENT[alt.id] ?? slot.equipment;
+  return {
+    ...slot,
+    ...alt,
+    equipment,
+    // A lat pulldown in the pull-up slot is not belt-loaded.
+    beltLoaded: alt.beltLoaded ?? (equipment === 'bodyweight' ? !!slot.beltLoaded : false),
+    maxSets: alt.maxSets ?? slot.maxSets,
+    // Hints and ladder steps describe the slot's own exercise, not its alternates.
+    firstHint: alt.firstHint ?? null,
+    nextRung: alt.nextRung ?? null,
+    requireTopSessions: alt.requireTopSessions ?? null,
+    loadStepKg: alt.loadStepKg ?? null,
+    slotId: slot.id,
+    optional: false,
+    alternates: []
+  };
+}
+
+/**
+ * Full definition for any exercise id — built-in slot, built-in alternate, or
+ * custom. Returns null for an id we have never heard of.
+ *
+ * Programs are searched newest first, slots then alternates within each, so an
+ * id resolves to its Revision 3 definition (a barbell hip thrust is now an
+ * 8–12 alternate, not Revision 2's 10–15 slot).
+ */
+export function findExerciseDef(id, custom = []) {
+  const mine = custom.find(e => e.id === id);
+  if (mine) return mine;
+
+  for (const program of ALL_PROGRAMS) {
+    const slot = slotIn(program, id);
+    if (slot) return slot;
+    const owned = alternateIn(program, id);
+    if (owned) return asAlternate(owned);
   }
 
   // Dropped from the program, but old sessions still reference it — resolve the
@@ -94,10 +106,20 @@ export function axialViolation(exerciseIds, swapIndex, newExerciseId, custom = [
  * the body (an upper-body custom lift is not offered inside a leg session).
  */
 export function pickerOptions(slot, sessionNum, custom = []) {
+  // Note: callers pass the custom exercises worth offering (see slotKeys).
   const alternates = (slot.alternates ?? []).filter(
     a => !a.unlocksAtSession || sessionNum >= a.unlocksAtSession
   );
   // Archived exercises still resolve by name in History, but are not offered again.
   const mine = custom.filter(e => !e.archived && !!e.isUpper === !!slot.isUpper);
   return { alternates, custom: mine };
+}
+
+/**
+ * The slot ids whose history counts as "used in this slot": the slot itself
+ * plus any Revision 2 slots it replaced, so your own exercises (a Bayesian
+ * curl logged in place of the old biceps curl) are still offered.
+ */
+export function slotKeys(slot) {
+  return new Set([slot.id, ...(slot.replaces ?? [])]);
 }

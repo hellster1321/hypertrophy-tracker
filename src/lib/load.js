@@ -37,6 +37,7 @@ export function isGymSpecific(def) {
 }
 
 export function loadStep(def, weight) {
+  if (def?.loadStepKg) return def.loadStepKg;
   const kind = equipmentOf(def);
   const upper = def?.isUpper !== false;
   if (kind === 'barbell') return upper ? 2.5 : 5;
@@ -52,7 +53,10 @@ export function loadStep(def, weight) {
 export function nextLoad(def, weight) {
   const kind = equipmentOf(def);
   if (!weight) {
-    if (def?.beltLoaded) return { load: FIRST_BELT_LOAD_KG, step: FIRST_BELT_LOAD_KG, kind, pct: null };
+    if (def?.beltLoaded) {
+      const first = def.loadStepKg ?? FIRST_BELT_LOAD_KG;
+      return { load: first, step: first, kind, pct: null };
+    }
     if (kind === 'bodyweight') return { load: 0, step: 0, kind, pct: null };
   }
   const step = loadStep(def, weight);
